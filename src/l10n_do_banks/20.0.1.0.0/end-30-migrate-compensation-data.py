@@ -15,8 +15,10 @@ What moves:
   history: payouts only settle approved plans, so the history never offsets a new payout.
 * **Receipt batch reports** become payout batches. **Payroll news** created from a receipt point to its payout: the
   news wizard skips payouts that have news, and paying that news in payroll marks the payout as paid.
-* **Contacts without an internal user** get an archived internal user that owns their history: a payout belongs to
-  a user, and archived users cannot log in nor count as licensed users.
+* Each contact keeps its history on the user sale_commission_payout gives it (``_get_commission_user``): its
+  internal user, else its portal user, else a new portal user with no password and no invitation, which cannot sign
+  in and needs no licence. Plans configured after the upgrade pick that same user, so the history and the new
+  payouts of a contact stay together.
 * **Payroll news types** marked as compensation news, with a salary rule, become commission news types.
 * *Cost at posting* (``account_move_line.standard_product_price``) stays: sale_commission_payout declares the same
   column, so uninstalling the old module keeps it.
@@ -31,7 +33,7 @@ What does not move:
 
 The old modules are kept when another installed module still depends on them; the history is migrated anyway.
 
-Plan, batch and login names are written in Spanish: they are data shown to Dominican users, created once, with no
+Plan and batch names are written in Spanish: they are data shown to Dominican users, created once, with no
 translation file behind them.
 """
 
@@ -54,7 +56,6 @@ OLD_POS_MODULE = "account_payment_compensation_pos"
 OLD_MODULES = (OLD_POS_MODULE, OLD_NEWS_MODULE, OLD_MODULE)
 LEGACY_PLAN_PREFIX = "Histórico - "
 LEGACY_PLAN_NO_PROFILE = "Histórico - Sin perfil"
-HISTORY_LOGIN = "historico.comisiones.%d"
 CHUNK = 500
 
 
@@ -117,16 +118,6 @@ def _read_compensation_data(cr):
     data["receipt_profiles"] = defaultdict(list)
     for receipt_id, profile_id in _pairs(cr, "account.compensation.receipt", "profile_ids"):
         data["receipt_profiles"][receipt_id].append(profile_id)
-    # Internal user of each contact; an archived one still owns the history of its contact.
-    cr.execute(
-        """
-        SELECT DISTINCT ON (u.partner_id) u.partner_id, u.id
-          FROM res_users u
-         WHERE NOT u.share
-      ORDER BY u.partner_id, u.active DESC, u.id
-        """
-    )
-    data["users"] = dict(cr.fetchall())
     return data
 
 
@@ -163,7 +154,7 @@ def _migrate_history(env, data):
     if not receipts:
         return
 
-    _create_history_users(env, data, receipts)
+    _set_history_users(env, receipts)
     _set_payout_states(receipts)
     if util.column_exists(cr, "l10n_do_hr_news", "compensation_receipt_id"):
         cr.execute(
@@ -203,50 +194,31 @@ def _migrate_history(env, data):
     _log_cutoffs(env, receipts, amounts)
 
 
-def _create_history_users(env, data, receipts):
-    """Give an archived internal user to every contact with receipts and no internal user."""
-    partner_ids = sorted({r["partner_id"] for r in receipts.values() if r["partner_id"] not in data["users"]})
-    if not partner_ids:
-        for receipt in receipts.values():
-            receipt["user_id"] = data["users"][receipt["partner_id"]]
-        return
-    company_of = {}
-    for receipt in receipts.values():
-        company_of.setdefault(receipt["partner_id"], receipt["company_id"])
-    env.cr.execute("SELECT login FROM res_users WHERE login = ANY(%s)", [[HISTORY_LOGIN % p for p in partner_ids]])
-    taken = {login for (login,) in env.cr.fetchall()}
-    internal = env.ref("base.group_user")
-    partners = env["res.partner"].with_context(active_test=False).browse(partner_ids)
-    active_partners = partners.filtered("active")
-    vals_list = []
+def _set_history_users(env, receipts):
+    """Hold the history of each contact on the user its new commissions will use.
+
+    ``_get_commission_user`` is what sale_commission_payout calls when a contact joins a plan: reusing it here keeps
+    the history and the payouts after the upgrade on one user. A contact without a user gets a portal user that
+    cannot sign in.
+    """
+    partners = (
+        env["res.partner"]
+        .with_context(active_test=False)
+        .browse(sorted({receipt["partner_id"] for receipt in receipts.values()}))
+    )
+    archived = partners.filtered(lambda partner: not partner.active)
+    users = {}
     for partner in partners:
-        login = HISTORY_LOGIN % partner.id
-        if login in taken:
-            login = f"{login}.{len(taken)}"
-        company_id = company_of[partner.id]
-        vals_list.append(
-            {
-                "name": partner.name,
-                "login": login,
-                "partner_id": partner.id,
-                "company_id": company_id,
-                "company_ids": [Command.set([company_id])],
-                "group_ids": [Command.set([internal.id])],
-                "active": False,
-            }
-        )
-    users = env["res.users"].with_context(active_test=False).create(vals_list)
-    # An archived user archives its contact; the contact may still be a customer, vendor or employee.
-    active_partners.active = True
-    for user in users:
-        data["users"][user.partner_id.id] = user.id
-        _logger.warning(
-            "Created archived user %r for %r: its compensation history needs a user, it had none.",
-            user.login,
-            user.partner_id.name,
-        )
+        had_user = bool(partner.user_ids)
+        users[partner.id] = partner._get_commission_user().id
+        if not had_user:
+            _logger.info("Enabled %r for commissions with a portal user: its history needs a user.", partner.name)
+    # the contact keeps its state: creating a user must not archive or restore it
+    changed = partners.filtered(lambda partner: partner.active == (partner in archived))
+    for partner in changed:
+        partner.active = partner not in archived
     for receipt in receipts.values():
-        receipt["user_id"] = data["users"][receipt["partner_id"]]
+        receipt["user_id"] = users[receipt["partner_id"]]
 
 
 def _set_payout_states(receipts):
