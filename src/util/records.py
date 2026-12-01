@@ -13,12 +13,10 @@ from psycopg2 import sql
 from psycopg2.extras import Json, execute_values
 
 try:
-    from odoo import modules
     from odoo.tools.convert import xml_import
     from odoo.tools.misc import file_open
     from odoo.tools.translate import xml_translate
 except ImportError:
-    from openerp import modules
     from openerp.tools.convert import xml_import
     from openerp.tools.misc import file_open
 
@@ -29,17 +27,18 @@ from .helpers import (
     _ir_values_value,
     _validate_model,
     model_of_table,
-    resolve_model_fields_path,
     table_of_model,
 )
 from .inconsistencies import break_recursive_loops
 from .indirect_references import indirect_references
 from .inherit import direct_inherit_parents, for_each_inherit
-from .misc import AUTOMATIC, chunks, version_between, version_gte
+from .misc import AUTOMATIC, chunks, get_modules, version_between, version_gte
 from .orm import env, flush
 from .pg import (
+    ColumnList,
     PGRegexp,
     SQLStr,
+    _existing_columns,
     _get_unique_indexes_with,
     _validate_table,
     column_exists,
@@ -50,7 +49,7 @@ from .pg import (
     format_query,
     get_columns,
     get_fk,
-    get_m2m_tables,
+    get_m2m_on,
     get_value_or_en_translation,
     parallel_execute,
     table_exists,
@@ -58,13 +57,318 @@ from .pg import (
 )
 from .report import add_to_migration_reports
 
-_logger = logging.getLogger(__name__)
-
 # python3 shims
 try:
     basestring  # noqa: B018
 except NameError:
     basestring = unicode = str
+
+__all__ = [
+    "add_view",
+    "delete_unused",
+    "edit_view",
+    "ensure_mail_alias_mapping",
+    "ensure_xmlid_match_record",
+    "force_noupdate",
+    "if_unchanged",
+    "is_changed",
+    "ref",
+    "refs",
+    "remove_act_window_view_mode",
+    "remove_asset",
+    "remove_group",
+    "remove_menus",
+    "remove_record",
+    "remove_records",
+    "remove_view",
+    "remove_views",
+    "rename_xmlid",
+    "replace_in_all_jsonb_values",
+    "replace_record_references",
+    "replace_record_references_batch",
+    "update_parent_path",
+    "update_record_from_xml",
+]
+
+_logger = logging.getLogger(__name__)
+
+if version_gte("15.0"):
+    from odoo.tools.misc import file_path
+elif version_gte("9.0"):
+    try:
+        from odoo.modules.module import get_resource_path
+    except ImportError:
+        from openerp.modules.module import get_resource_path
+
+    file_path = lambda path: get_resource_path(*path.split("/", 1))
+else:
+    # doesn't matter as `xml_filename` is not used in older version.
+    file_path = lambda path: path
+
+
+def remove_views(cr, *xml_ids, **kwargs):
+    """
+    Remove multiple views and all their descendants.
+
+    This function removes the given views and their inherited views, as long as they are
+    part of a module. It also removes multi-website COWed views. Whether child or COWed
+    views are removed or merely disabled is decided by its linked :term:`xml_id <external
+    identifier>`; a view that belongs to a module is removed, a user-defined one is
+    disabled.
+
+    :param str xml_ids: the :term:`xml_ids <external identifier>` of the views to remove
+    """
+    logger = kwargs.pop("logger", _logger)
+    view_ids = kwargs.pop("view_ids", None)
+    if kwargs:
+        raise TypeError("remove_views() got an unexpected keyword argument {!r}".format(kwargs.popitem()[0]))
+    return _remove_views(cr, xml_ids=xml_ids, view_ids=view_ids, logger=logger)
+
+
+def _remove_views(cr, xml_ids=None, view_ids=None, logger=_logger):
+    existing = _existing_columns(cr, [("ir_ui_view", col) for col in ["key", "mode", "active"]])
+    has_key = ("ir_ui_view", "key") in existing
+    has_mode = ("ir_ui_view", "mode") in existing
+    has_active = ("ir_ui_view", "active") in existing
+
+    v_key = SQLStr("v.key" if has_key else "NULL")
+
+    init_xml = init_key = "SELECT 0 AS id, '' AS xml_id, '' AS key, TRUE AS remove WHERE FALSE"
+    if xml_ids:
+        xml_ids_params = [list(tup) for tup in zip(*(x.split(".", 1) for x in xml_ids))]
+        cr.execute(
+            """
+            WITH xmlid AS (
+                SELECT UNNEST(%s) AS module,
+                       UNNEST(%s) AS name
+            ) SELECT d.module || '.' || d.name,
+                     d.model
+                FROM xmlid
+                JOIN ir_model_data d
+                  ON xmlid.module = d.module
+                 AND xmlid.name = d.name
+                 AND d.model != 'ir.ui.view'
+            """,
+            xml_ids_params,
+        )
+        if cr.rowcount:
+            raise ValueError("`{}` refers to '{}', it must refer to 'ir.ui.view'".format(*cr.fetchone()))
+        init_xml = cr.mogrify(
+            """
+            WITH xmlid AS (
+                SELECT UNNEST(%s) AS module,
+                       UNNEST(%s) AS name
+            ) SELECT v.id AS id,
+                     d.module || '.' || d.name AS xml_id,
+                     {v_key} AS key,
+                     TRUE AS remove
+                FROM xmlid
+                JOIN ir_model_data d
+                  ON xmlid.module = d.module
+                 AND xmlid.name = d.name
+                JOIN ir_ui_view v
+                  ON v.id = d.res_id
+            """,
+            xml_ids_params,
+        ).decode()
+        init_xml = format_query(cr, init_xml, v_key=v_key)
+    if view_ids:
+        init_key = cr.mogrify(
+            """
+            SELECT v.id AS id,
+                   d.module || '.' || d.name AS xml_id,
+                   {v_key} AS key,
+                   TRUE AS remove
+              FROM ir_ui_view v
+         LEFT JOIN ir_model_data d
+                ON d.res_id = v.id
+               AND d.model='ir.ui.view'
+             WHERE v.id = ANY(%s)
+            """,
+            [view_ids],
+        ).decode()
+        init_key = format_query(cr, init_key, v_key=v_key)
+
+    extra_disable = ""
+    mode_primary = ""
+    if has_mode:  # From v8, disabling requires setting mode to 'primary'
+        mode_primary = ",  mode = 'primary' "
+        extra_disable += mode_primary
+    if has_active:  # Column was not present in v7 and older
+        extra_disable += ", active = false "
+
+    # We start from the ids of views to remove along with their xmlids
+    # Resolve recursively all views that need removal
+    query = format_query(
+        cr,
+        """
+        WITH RECURSIVE init AS (
+            {init_xml}
+             UNION
+            {init_key}
+        ), data_tree AS (
+             TABLE init
+
+             UNION
+
+                -- add the child views and the COWed ones (same key)
+            SELECT v.id AS id,
+                   d.module || '.' || d.name AS xml_id,
+                   {v_key} AS key,
+                   CASE WHEN v.inherit_id = t.id
+                        -- a child belonging to a module is removed, a custom one disabled
+                        THEN d.module IS NOT NULL AND d.module !~ '^_'
+                        -- a COWed view is always removed
+                        ELSE TRUE
+                   END AS remove
+              FROM ir_ui_view v
+              JOIN data_tree t
+                -- the key relation only spreads from the view owning the key, the one
+                -- having an xml_id, to its copies. Otherwise, removing a single COWed
+                -- view would drag in the view it duplicates and all its other copies.
+                ON (v.inherit_id = t.id OR ({v_key} = t.key AND v.id != t.id AND t.xml_id IS NOT NULL))
+               AND t.remove
+         LEFT JOIN ir_model_data d
+                ON d.res_id = v.id
+               AND d.model = 'ir.ui.view'
+        ), disable_view AS (
+            UPDATE ir_ui_view v_disable
+               SET name = CONCAT(
+                              v_disable.name,
+                              ' - old view, inherited from ',
+                              COALESCE(d.module || '.' || d.name, {v_key}, v.id::text)
+                          ),
+                   inherit_id = NULL
+                   {extra_disable}
+              FROM data_tree t,
+                   ir_ui_view v
+         LEFT JOIN ir_model_data d
+                ON d.res_id = v.id
+               AND d.model = 'ir.ui.view'
+             WHERE v_disable.id = t.id
+               AND t.remove IS NOT TRUE
+               AND v.id = v_disable.inherit_id
+        ), remove_view AS (
+            UPDATE ir_ui_view v_remove
+               SET inherit_id = NULL
+                   {mode_primary}
+              FROM data_tree t
+             WHERE v_remove.id = t.id
+               AND t.remove
+        )
+        SELECT t.id,
+               t.xml_id,
+               t.key,
+               t.remove,
+               -- the kind is only reported, computed here to keep `data_tree` rows unique
+               CASE WHEN t.xml_id IS NOT NULL THEN 'built-in'
+                    WHEN v.inherit_id IS NULL AND {v_key} IS NOT NULL THEN 'COWed'
+                    ELSE 'user-defined'
+               END AS kind,
+               v.name,
+               v.inherit_id
+          FROM data_tree t
+          JOIN ir_ui_view v
+            ON v.id = t.id
+        """,
+        v_key=v_key,
+        init_xml=SQLStr(init_xml),
+        init_key=SQLStr(init_key),
+        extra_disable=SQLStr(extra_disable),
+        mode_primary=SQLStr(mode_primary),
+    )
+    cr.execute(query)
+    data = cr.fetchall()
+    if not data:
+        return
+    theme_view_ids = set()
+    if table_exists(cr, "theme_ir_ui_view"):
+        cr.execute(
+            """
+            WITH to_rem AS (
+                SELECT UNNEST(%s) AS id
+            )
+            SELECT view.id
+              FROM theme_ir_ui_view theme
+              JOIN ir_ui_view view
+                ON theme.id = view.theme_template_id
+              JOIN to_rem
+                ON theme.inherit_id = 'ir.ui.view,'|| to_rem.id
+            """,
+            [[r[0] for r in data]],
+        )
+        theme_view_ids = {r[0] for r in cr.fetchall()}
+    remove_ids = []
+    for view_id, xml_id, key, remove, kind, view_name, parent_id in data:
+        # identify the view by its xml_id, falling back on its name, followed by what
+        # explains why it is affected; the key links a COWed view to the view it duplicates
+        details = "id={}, inherit_id={}".format(view_id, parent_id)
+        if has_key:
+            details = "{}, key={}".format(details, key)
+        label = "`{}` ({})".format(xml_id or view_name, details)
+        if remove:
+            remove_ids.append(view_id)
+            if logger:
+                logger.info("remove deprecated %s view %s", kind, label)
+        else:
+            if logger:
+                logger.warning("deactivate deprecated %s view %s as its parent view is removed", kind, label)
+            if view_id not in theme_view_ids:
+                add_to_migration_reports({"id": view_id, "name": view_name}, "Disabled views")
+
+    remove_records(cr, "ir.ui.view", remove_ids)
+
+    matches = {v for r in data for v in r[1:3] if v}  # collect xmlids and keys
+    if not matches:
+        return
+    # Remove stale t-calls
+    arch_col = (
+        get_value_or_en_translation(cr, "ir_ui_view", "arch_db")
+        if column_exists(cr, "ir_ui_view", "arch_db")
+        else "arch"
+    )
+    pattern = r"""\yt-call=(["'])({})\1""".format("|".join(re.escape(m) for m in matches))
+    cr.execute(
+        format_query(
+            cr,
+            """
+            SELECT iv.id,
+                   imd.module,
+                   imd.name
+              FROM ir_ui_view iv
+         LEFT JOIN ir_model_data imd
+                ON iv.id = imd.res_id
+               AND imd.model = 'ir.ui.view'
+             WHERE {} ~ %s
+        """,
+            sql.SQL(arch_col),
+        ),
+        [pattern],
+    )
+    standard_modules = set(get_modules()) - {"studio_customization"}
+    for vid, module, name in cr.fetchall():
+        removed = []
+        with edit_view(cr, view_id=vid) as arch:
+            for node in arch.findall(".//t[@t-call]"):
+                tcall = node.get("t-call")
+                if tcall in matches:
+                    parent = node.getparent()
+                    if node.tail:
+                        # the tail is still part of the rendered content, keep it
+                        previous = node.getprevious()
+                        if previous is not None:
+                            previous.tail = (previous.tail or "") + node.tail
+                        else:
+                            parent.text = (parent.text or "") + node.tail
+                    parent.remove(node)
+                    removed.append(tcall)
+        if logger and removed and (not module or module not in standard_modules):
+            logger.info(
+                "The view %swith ID: %s has been updated, removed t-calls to deprecated %r",
+                ("`{}.{}` ".format(module, name) if module else ""),
+                vid,
+                removed[0] if len(removed) == 1 else sorted(set(removed)),
+            )
 
 
 def remove_view(cr, xml_id=None, view_id=None, silent=False, key=None):
@@ -72,8 +376,7 @@ def remove_view(cr, xml_id=None, view_id=None, silent=False, key=None):
     Remove a view and all its descendants.
 
     This function recursively deletes the given view and its inherited views, as long as
-    they are part of a module. It will fail as soon as a custom view exists anywhere in
-    the hierarchy. It also removes multi-website COWed views.
+    they are part of a module. It also removes multi-website COWed views.
 
     :param str xml_id: optional, the xml_id of the view to remove
     :param int view_id: optional, the ID of the view to remove
@@ -84,99 +387,37 @@ def remove_view(cr, xml_id=None, view_id=None, silent=False, key=None):
 
     .. warning::
        Either `xml_id` or `view_id` must be set. Specifying both will raise an error.
+
+    .. tip::
+       When removing more than one view, use :func:`~odoo.upgrade.util.remove_views`, it
+       batches the expensive operations::
+
+          util.remove_views(cr, "module.view_one", "module.view_two")
     """
     assert bool(xml_id) ^ bool(view_id)
-    if xml_id:
-        view_id = ref(cr, xml_id)
-        if view_id:
-            module, _, name = xml_id.partition(".")
-            cr.execute("SELECT model FROM ir_model_data WHERE module=%s AND name=%s", [module, name])
-
-            [model] = cr.fetchone()
-            if model != "ir.ui.view":
-                raise ValueError("%r should point to a 'ir.ui.view', not a %r" % (xml_id, model))
-    else:
-        # search matching xmlid for logging or renaming of custom views
-        xml_id = "?"
-        if not key:
-            cr.execute("SELECT module, name FROM ir_model_data WHERE model='ir.ui.view' AND res_id=%s", [view_id])
-            if cr.rowcount:
-                xml_id = "%s.%s" % cr.fetchone()
-
-    # From given or determined xml_id, the views duplicated in a multi-website
-    # context are to be found and removed.
-    if xml_id != "?" and column_exists(cr, "ir_ui_view", "key"):
-        cr.execute("SELECT id FROM ir_ui_view WHERE key = %s AND id != %s", [xml_id, view_id])
-        for [v_id] in cr.fetchall():
-            remove_view(cr, view_id=v_id, silent=silent, key=xml_id)
-
-    if not key and column_exists(cr, "ir_ui_view", "key"):
-        cr.execute("SELECT key FROM ir_ui_view WHERE id = %s and key != %s", [view_id, xml_id])
-        [key] = cr.fetchone() or [None]
-
-    # Occurrences of xml_id and key in the t-call of views are to be found and removed.
-    if xml_id != "?":
-        _remove_redundant_tcalls(cr, xml_id)
-    if key and key != xml_id:
-        _remove_redundant_tcalls(cr, key)
-
-    if not view_id:
-        return
-
-    cr.execute(
-        """
-        SELECT v.id, x.module || '.' || x.name, v.name
-        FROM ir_ui_view v LEFT JOIN
-           ir_model_data x ON (v.id = x.res_id AND x.model = 'ir.ui.view' AND x.module !~ '^_')
-        WHERE v.inherit_id = %s;
-    """,
-        [view_id],
-    )
-    for child_id, child_xml_id, child_name in cr.fetchall():
-        if child_xml_id:
-            if not silent:
-                _logger.info(
-                    "remove deprecated built-in view %s (ID %s) as parent view %s (ID %s) is going to be removed",
-                    child_xml_id,
-                    child_id,
-                    xml_id,
-                    view_id,
-                )
-            remove_view(cr, child_xml_id, silent=True)
-        else:
-            if not silent:
-                _logger.warning(
-                    "deactivate deprecated custom view with ID %s as parent view %s (ID %s) is going to be removed",
-                    child_id,
-                    xml_id,
-                    view_id,
-                )
-            disable_view_query = """
-                UPDATE ir_ui_view
-                SET name = (name || ' - old view, inherited from ' || %%s),
-                    inherit_id = NULL
-                    %s
-                    WHERE id = %%s
+    xml_ids = [xml_id] if xml_id else []
+    view_ids = [view_id] if view_id else None
+    logger = None if silent else _logger
+    remove_views(cr, *xml_ids, view_ids=view_ids, logger=logger)
+    if key and view_id:
+        # remove by key whatever survived; only the COWed views, the ones without an
+        # xml_id of their own. The view owning the key is not implied by its copies.
+        cr.execute(
             """
-            # In 8.0, disabling requires setting mode to 'primary'
-            extra_set_sql = ""
-            if column_exists(cr, "ir_ui_view", "mode"):
-                extra_set_sql = ",  mode = 'primary' "
-
-            # Column was not present in v7 and it's older version
-            if column_exists(cr, "ir_ui_view", "active"):
-                extra_set_sql += ", active = false "
-
-            disable_view_query = disable_view_query % extra_set_sql
-            cr.execute(disable_view_query, (key or xml_id, child_id))
-            add_to_migration_reports(
-                {"id": child_id, "name": child_name},
-                "Disabled views",
-            )
-    if not silent:
-        _logger.info("remove deprecated %s view %s (ID %s)", (key and "COWed") or "built-in", key or xml_id, view_id)
-
-    remove_records(cr, "ir.ui.view", [view_id])
+            SELECT v.id
+              FROM ir_ui_view v
+         LEFT JOIN ir_model_data d
+                ON d.res_id = v.id
+               AND d.model = 'ir.ui.view'
+             WHERE v.key = %s
+               AND v.id != %s
+               AND d.id IS NULL
+            """,
+            [key, view_id],
+        )
+        view_ids = [r[0] for r in cr.fetchall()]
+        if view_ids:
+            remove_views(cr, view_ids=view_ids, logger=logger)
 
 
 @contextmanager
@@ -245,8 +486,8 @@ def edit_view(cr, xmlid=None, view_id=None, skip_if_not_noupdate=True, active="a
             view_id, noupdate = data
 
     if view_id and not (skip_if_not_noupdate and not noupdate):
-        arch_col = "arch_db" if column_exists(cr, "ir_ui_view", "arch_db") else "arch"
-        jsonb_column = column_type(cr, "ir_ui_view", arch_col) == "jsonb"
+        arch_col = "arch_db" if version_gte("10.0") or column_exists(cr, "ir_ui_view", "arch_db") else "arch"
+        jsonb_column = version_gte("17.0") or column_type(cr, "ir_ui_view", arch_col) == "jsonb"
         cr.execute(
             """
                 SELECT {arch}
@@ -295,6 +536,7 @@ def edit_view(cr, xmlid=None, view_id=None, skip_if_not_noupdate=True, active="a
 
 
 def add_view(cr, name, model, view_type, arch_db, inherit_xml_id=None, priority=16, key=None):
+    _validate_model(model)
     inherit_id = None
     if inherit_xml_id:
         inherit_id = ref(cr, inherit_xml_id)
@@ -309,13 +551,24 @@ def add_view(cr, name, model, view_type, arch_db, inherit_xml_id=None, priority=
     arch_col = "arch_db" if column_exists(cr, "ir_ui_view", "arch_db") else "arch"
     jsonb_column = column_type(cr, "ir_ui_view", arch_col) == "jsonb"
     arch_column_value = Json({"en_US": arch_db}) if jsonb_column else arch_db
+    extra = (
+        [arch_col]
+        + (["key"] if key_exist else [])
+        + (["visibility"] if column_exists(cr, "ir_ui_view", "visibility") and version_gte("saas~19.3") else [])
+    )
+    columns = ColumnList.from_unquoted(cr, extra)
+    params = ["%({})s".format(x) for x in extra]
     cr.execute(
-        """
-        INSERT INTO ir_ui_view(name, "type",  model, inherit_id, mode, active, priority, %s)
-        VALUES(%%(name)s, %%(view_type)s, %%(model)s, %%(inherit_id)s, %%(mode)s, 't', %%(priority)s, %%(arch_db)s %s)
-        RETURNING id
-    """
-        % (arch_col + (", key" if key_exist else ""), ", %(key)s" if key_exist else ""),
+        format_query(
+            cr,
+            """
+            INSERT INTO ir_ui_view(name, "type",  model, inherit_id, mode, active, priority{columns})
+            VALUES(%(name)s, %(view_type)s, %(model)s, %(inherit_id)s, %(mode)s, 't', %(priority)s{values})
+            RETURNING id
+            """,
+            columns=columns.using(leading_comma=True),
+            values=SQLStr(", " + ", ".join(params)),
+        ),
         {
             "name": name,
             "view_type": view_type,
@@ -324,7 +577,8 @@ def add_view(cr, name, model, view_type, arch_db, inherit_xml_id=None, priority=
             "mode": "extension" if inherit_id else "primary",
             "priority": priority,
             "key": key,
-            "arch_db": arch_column_value,
+            "visibility": "public",
+            arch_col: arch_column_value,
         },
     )
     return cr.fetchone()[0]
@@ -388,6 +642,7 @@ def remove_record(cr, name):
 
 
 def remove_records(cr, model, ids):
+    _validate_model(model)
     if not ids:
         return
 
@@ -422,6 +677,28 @@ def remove_records(cr, model, ids):
                 remove_records(cr, inh.model, [rid for (rid,) in cr.fetchall()])
 
     table = table_of_model(cr, model)
+    m2m_tables = [m[0] for m in get_m2m_on(cr, table)]
+    delete_queries = []
+    for fk_tbl, fk_col, _, fk_act in get_fk(cr, table, quote_ident=False):
+        if not (fk_act == "c" and fk_tbl not in m2m_tables):
+            continue
+        delete_queries.append(
+            cr.mogrify(
+                format_query(
+                    cr,
+                    """
+                        DELETE FROM ir_model_data
+                              WHERE model = %s
+                                AND res_id IN (SELECT id FROM {fk_tbl} WHERE {fk_col} IN %s)
+                    """,
+                    fk_tbl=fk_tbl,
+                    fk_col=fk_col,
+                ),
+                [model_of_table(cr, fk_tbl), ids],
+            ),
+        )
+    if delete_queries:
+        parallel_execute(cr, delete_queries)
     base_query = format_query(cr, "DELETE FROM {} WHERE id IN %s", table)
     parallel_execute(
         cr,
@@ -429,8 +706,17 @@ def remove_records(cr, model, ids):
     )
     for ir in indirect_references(cr, bound_only=True):
         if not ir.company_dependent_comodel:
-            query = 'DELETE FROM "{}" WHERE {} AND "{}" IN %s'.format(ir.table, ir.model_filter(), ir.res_id)
-            cr.execute(query, [model, ids])
+            query = format_query(
+                cr,
+                "DELETE FROM {} WHERE {} AND {} IN %s",
+                ir.table,
+                ir.model_filter(),
+                ir.res_id,
+            )
+            parallel_execute(
+                cr,
+                [cr.mogrify(query, [model, chunk_ids]).decode() for chunk_ids in chunks(ids, 1000, fmt=tuple)],
+            )
         elif ir.company_dependent_comodel == model:
             json_path = cr.mogrify(
                 "$.* ? ({})".format(" || ".join(["@ == %s"] * len(ids))),
@@ -477,6 +763,7 @@ def remove_records(cr, model, ids):
 
 
 def _rm_refs(cr, model, ids=None):
+    _validate_model(model)
     if ids is None:
         match = "like %s"
         needle = model + ",%"
@@ -531,10 +818,12 @@ def _rm_refs(cr, model, ids=None):
 
 
 def _remove_import_export_paths(cr, model, field=None):
+    _validate_model(model)
     export_q = """
-            SELECT el.id,
-                   e.resource,
-                   STRING_TO_ARRAY(el.name, '/')
+            SELECT 'ir.exports.line' as impex_model,
+                   el.id as impex_id,
+                   e.resource as model,
+                   STRING_TO_ARRAY(el.name, '/') as path
               FROM ir_exports_line el
               JOIN ir_exports e
                 ON el.export_id = e.id
@@ -543,33 +832,71 @@ def _remove_import_export_paths(cr, model, field=None):
         export_q = cr.mogrify(export_q + " WHERE el.name ~ %s ", [r"\y{}\y".format(field)]).decode()
     else:
         export_q += " WHERE el.name IS NOT NULL"
+    impex = [export_q]
 
-    impex_data = [(export_q, "ir_exports_line")]
     if table_exists(cr, "base_import_mapping"):
         import_q = """
-            SELECT id,
-                   res_model,
-                   STRING_TO_ARRAY(field_name, '/')
+            SELECT 'base_import.mapping' as impex_model,
+                   id as impex_id,
+                   res_model as model,
+                   STRING_TO_ARRAY(field_name, '/') as path
               FROM base_import_mapping
             """
         if field:
             import_q = cr.mogrify(import_q + " WHERE field_name ~ %s ", [r"\y{}\y".format(field)]).decode()
         else:
             import_q += " WHERE field_name IS NOT NULL "
-        impex_data.append((import_q, "base_import_mapping"))
+        impex.append(import_q)
 
-    for query, impex_model in impex_data:
-        cr.execute(query)
-        to_rem = [
-            path_id
-            for path_id, related_model, path in cr.fetchall()
-            if any(
-                x.field_model == model and (field is None or x.field_name == field)
-                for x in resolve_model_fields_path(cr, related_model, path)
+    path_candidates = " UNION ALL ".join(impex)
+    field_filter = "field_name = %(field)s" if field is not None else "true"
+    query = format_query(
+        cr,
+        """
+            WITH RECURSIVE _paths_candidates AS (
+                {path_candidates}
+            ),
+            resolved_fields_path AS (
+               SELECT p.impex_model,
+                      p.impex_id,
+                      imf.model AS field_model,
+                      imf.name AS field_name,
+                      imf.relation AS relation_model,
+                      p.path AS path,
+                      1 AS part_index
+                 FROM _paths_candidates p
+                 JOIN ir_model_fields imf
+                   ON imf.model = p.model
+                  AND imf.name = p.path[1]
+
+                UNION ALL
+
+               SELECT rfp.impex_model,
+                      rfp.impex_id,
+                      rimf.model AS field_model,
+                      rimf.name AS field_name,
+                      rimf.relation AS relation_model,
+                      rfp.path AS path,
+                      rfp.part_index + 1 AS part_index
+                 FROM resolved_fields_path rfp
+                 JOIN ir_model_fields rimf
+                   ON rimf.model = rfp.relation_model
+                  AND rimf.name = rfp.path[rfp.part_index + 1]
+                WHERE cardinality(rfp.path) > rfp.part_index
             )
-        ]
-        if to_rem:
-            remove_records(cr, impex_model, to_rem)
+            SELECT impex_model,
+                   array_agg(DISTINCT impex_id)
+              FROM resolved_fields_path
+             WHERE field_model = %(model)s
+               AND {field_filter}
+          GROUP BY impex_model
+        """,
+        path_candidates=SQLStr(path_candidates),
+        field_filter=SQLStr(field_filter),
+    )
+    cr.execute(query, {"model": model, "field": field})
+    for impex_model, impex_ids in cr.fetchall():
+        remove_records(cr, impex_model, impex_ids)
 
 
 def is_changed(cr, xmlid, interval="1 minute"):
@@ -696,8 +1023,23 @@ def remove_group(cr, xml_id=None, group_id=None):
     # Get all fks from table res_groups
     fks = get_fk(cr, "res_groups", quote_ident=False)
 
+    if table_exists(cr, "rule_group_rel"):
+        # special case for the rules
+        # We have to delete the rules that are linked to only this group so they don't become global
+        cr.execute(
+            """
+                SELECT rule_group_id
+                  FROM rule_group_rel
+              GROUP BY rule_group_id
+                HAVING array_agg(group_id) = %s
+            """,
+            [[group_id]],
+        )
+        if cr.rowcount:
+            remove_records(cr, "ir.rule", [r for (r,) in cr.fetchall()])
+
     # Remove records referencing the group_id from the referencing tables (restrict fks)
-    standard_tables = ["ir_model_access", "rule_group_rel"]
+    standard_tables = ["ir_model_access", "rule_group_rel", "ir_access"]
     custom_tables = []
     for foreign_table, foreign_column, _, on_delete_action in fks:
         if on_delete_action == "r":
@@ -969,6 +1311,7 @@ def ensure_xmlid_match_record(cr, xmlid, model, values):
        This function is useful when migrating in-database records into a custom module, to
        create the xml_ids before the module is updated and avoid duplication.
     """
+    _validate_model(model)
     if "." not in xmlid:
         raise ValueError("Please use fully qualified name <module>.<name>")
 
@@ -1068,7 +1411,8 @@ def update_record_from_xml(
                                    should also be updated.
     :param set(str) or None fields: optional list of fields to include in the XML declaration.
                                     If set, all other fields will be ignored. When set, record
-                                    won't be created if missing.
+                                    won't be created if missing and all fields not found in
+                                    the XML declaration will be set to NULL/their default.
 
     .. warning::
        This functions uses the ORM, therefore it can only be used after **all** models
@@ -1130,6 +1474,7 @@ def __update_record_from_xml(
         model, res_id, noupdate = cr.fetchone()
         if model == "ir.model":
             return
+        table = table_of_model(cr, model)
     elif not force_create:
         _logger.warning("Record %r not found in database. Skip update.", xmlid)
         return
@@ -1140,7 +1485,6 @@ def __update_record_from_xml(
 
     write_data = None
     if reset_write_metadata:
-        table = table_of_model(cr, model)
         cr.execute("SELECT write_uid, write_date, id FROM {} WHERE id=%s".format(table), [res_id])
         write_data = cr.fetchone()
 
@@ -1165,6 +1509,7 @@ def __update_record_from_xml(
         elif ref.split(".")[0] == from_module:
             extra_references.append(ref)
 
+    xml_fields = set()
     for f in manifest.get("data", []):
         if not f.endswith(".xml"):
             continue
@@ -1172,7 +1517,7 @@ def __update_record_from_xml(
             doc = lxml.etree.parse(fp)
             for node in doc.xpath(xpath):
                 found = True
-                xml_filename = "{}/{}".format(from_module, f)
+                xml_filename = file_path("{}/{}".format(from_module, f))
                 root = roots.get(xml_filename)
                 if root is None:
                     # use a data tag inside openerp tag to be compatible with all supported versions
@@ -1182,6 +1527,8 @@ def __update_record_from_xml(
                     for fn in node.xpath("./field[@name]"):
                         if fn.attrib["name"] not in fields:
                             node.remove(fn)
+                        xml_fields.add(fn.attrib["name"])
+
                 root[0].append(node)
 
                 if node.tag == "menuitem" and parent.tag == "menuitem" and "parent_id" not in node.attrib:
@@ -1212,6 +1559,20 @@ def __update_record_from_xml(
         suffix = " in %r module" % from_module if from_module != module else ""
         raise ValueError("Cannot find %r%s" % (xmlid, suffix))
 
+    new_env = env(cr)
+
+    # override requested fields not found in xml
+    if fields is not None:
+        missing_fields = set(fields) - xml_fields
+        if missing_fields:
+            fields_default = new_env[model].default_get(missing_fields)
+            for field in missing_fields:
+                field_default = fields_default.get(field)
+                if field_default is None:
+                    root[0][-1].append(lxml.builder.E.field(name=field, eval="False"))
+                else:
+                    root[0][-1].append(lxml.builder.E.field(str(field_default), name=field))
+
     done_refs.add(xmlid)
     for ref in extra_references:
         if ref in done_refs:
@@ -1229,7 +1590,14 @@ def __update_record_from_xml(
             done_refs=done_refs,
         )
 
-    cr_or_env = env(cr) if version_gte("saas~16.2") else cr
+    if version_gte("saas~15.4"):
+        new_env.invalidate_all()
+    elif version_gte("11.0"):
+        new_env.cache.invalidate()
+    elif version_gte("8.0"):
+        new_env.invalidate_all()
+
+    cr_or_env = new_env if version_gte("saas~16.2") else cr
     parse_kw = {"mode": "update"} if version_between("8.0", "12.0") else {}
     for xml_filename, root in roots.items():
         kw = {"xml_filename": xml_filename} if version_gte("8.saas~6") else {}
@@ -1237,7 +1605,7 @@ def __update_record_from_xml(
         importer.parse(root, **parse_kw)
 
     if version_gte("13.0"):
-        flush(env(cr)["base"])
+        flush(new_env["base"])
 
     if noupdate:
         force_noupdate(cr, xmlid, noupdate=True)
@@ -1397,7 +1765,7 @@ def delete_unused(cr, *xmlids, **kwargs):
         else:
             kids_query = format_query(cr, "SELECT id, ARRAY[id] AS children FROM {0} WHERE id = ANY(%(ids)s)", table)
 
-        m2m_tables = include_m2m if include_m2m != "*" else get_m2m_tables(cr, table)
+        m2m_tables = include_m2m if include_m2m != "*" else [r[0] for r in get_m2m_on(cr, table)]
 
         sub = " UNION ALL ".join(
             [
@@ -1865,6 +2233,7 @@ def replace_in_all_jsonb_values(cr, table, column, old, new, extra_filter=None):
                              include `{parallel_filter}` to execute the query in parallel,
                              see :func:`~odoo.upgrade.util.pg.explode_execute`
     """
+    _validate_table(table)
     re_old = (
         old
         if isinstance(old, PGRegexp)
@@ -1930,6 +2299,7 @@ def ensure_mail_alias_mapping(cr, model, record_xmlid, alias_xmlid, alias_name):
 
 
 def remove_act_window_view_mode(cr, model, view_mode):
+    _validate_model(model)
     default = "list,form" if version_gte("saas~17.5") else "tree,form"
     cr.execute(
         """
@@ -1956,56 +2326,13 @@ def remove_act_window_view_mode(cr, model, view_mode):
     )
 
 
-def _remove_redundant_tcalls(cr, match):
-    """
-    Remove t-calls of the removed view.
-
-    This function removes the t-calls to `match`.
-
-    :param str match: t-calls value to remove, typically it would be a view's xml_id or key
-    """
-    arch_col = (
-        get_value_or_en_translation(cr, "ir_ui_view", "arch_db")
-        if column_exists(cr, "ir_ui_view", "arch_db")
-        else "arch"
-    )
-    cr.execute(
-        format_query(
-            cr,
-            """
-            SELECT iv.id,
-                   imd.module,
-                   imd.name
-              FROM ir_ui_view iv
-         LEFT JOIN ir_model_data imd
-                ON iv.id = imd.res_id
-               AND imd.model = 'ir.ui.view'
-             WHERE {} ~ %s
-        """,
-            sql.SQL(arch_col),
-        ),
-        [r"""\yt-call=(["']){}\1""".format(re.escape(match))],
-    )
-    standard_modules = set(modules.get_modules()) - {"studio_customization"}
-    for vid, module, name in cr.fetchall():
-        with edit_view(cr, view_id=vid) as arch:
-            for node in arch.findall(".//t[@t-call='{}']".format(match)):
-                node.getparent().remove(node)
-        if not module or module not in standard_modules:
-            _logger.info(
-                "The view %swith ID: %s has been updated, removed t-calls to deprecated %r",
-                ("`{}.{}` ".format(module, name) if module else ""),
-                vid,
-                match,
-            )
-
-
 def update_parent_path(cr, model, parent_field="parent_id"):
     """
     Trigger the update of parent paths in a model.
 
     :meta private: exclude from online docs
     """
+    _validate_model(model)
     if not version_gte("saas~11.3"):
         _logger.error("parent_left and parent_right must be computed via the ORM")
         return

@@ -17,6 +17,8 @@ from .indirect_references import indirect_references
 from .inherit import for_each_inherit, inherit_parents
 from .misc import _cached, chunks, log_progress, version_gte
 from .pg import (
+    SQLStr,
+    _existing_columns,
     _get_unique_indexes_with,
     column_exists,
     column_type,
@@ -25,7 +27,7 @@ from .pg import (
     explode_query_range,
     format_query,
     get_fk,
-    get_m2m_tables,
+    get_m2m_on,
     get_value_or_en_translation,
     parallel_execute,
     query_ids,
@@ -37,8 +39,16 @@ from .pg import (
 # avoid namespace clash
 from .pg import rename_table as pg_rename_table
 from .records import _remove_import_export_paths, _rm_refs, remove_records, remove_view, replace_record_references_batch
-from .report import add_to_migration_reports
+from .report import add_to_migration_reports, html_escape, report_with_list
 
+__all__ = [
+    "convert_model_to_abstract",
+    "delete_model",
+    "merge_model",
+    "remove_inherit_from_model",
+    "remove_model",
+    "rename_model",
+]
 _logger = logging.getLogger(__name__)
 
 
@@ -78,39 +88,95 @@ def remove_model(cr, model, drop_table=True, ignore_m2m=()):
     chunk_size = 1000
     notify = False
     unk_id = _unknown_model_id(cr)
+    table = table_of_model(cr, model)
+    cr.execute(
+        """
+        SELECT con.conname,
+               att.attname,
+               cl2.relname,
+               fatt.attname
+          FROM pg_constraint con
+          JOIN pg_class cl2
+            ON cl2.oid = con.confrelid
+          JOIN pg_attribute att
+            ON att.attrelid = con.conrelid
+           AND att.attnum = con.conkey[1]
+          JOIN pg_attribute fatt
+            ON fatt.attrelid = con.confrelid
+           AND fatt.attnum = con.confkey[1]
+         WHERE con.conrelid = to_regclass(%s)
+           AND con.contype = 'f'
+           AND con.confdeltype IN ('r', 'a')
+           AND array_length(con.conkey, 1) = 1
+        """,
+        [table],
+    )
+    for conname, column, ref_table, ref_col in cr.fetchall():
+        cr.execute(
+            format_query(
+                cr,
+                """
+                ALTER TABLE {table}
+                ALTER COLUMN {column} DROP NOT NULL,
+                 DROP CONSTRAINT {conname},
+                  ADD CONSTRAINT {conname} FOREIGN KEY ({column}) REFERENCES {ref_table}({ref_col}) ON DELETE SET NULL
+                """,
+                table=table,
+                column=column,
+                conname=conname,
+                ref_table=ref_table,
+                ref_col=ref_col,
+            )
+        )
+
+    # transient field added in 9.0; abstract field added in saas~18.1
+    # it safe to use them even if their values hasn't been populated yet (the column will either
+    # be FALSE or NULL), as we will only skip some parts if they are set to true.
+    mod_cols = {c: c for _, c in _existing_columns(cr, [("ir_model", "transient"), ("ir_model", "abstract")])}
+
+    cr.execute(
+        format_query(
+            cr,
+            "SELECT id, {}, {} IS TRUE, {} IS TRUE FROM ir_model WHERE model=%s",
+            get_value_or_en_translation(cr, "ir_model", "name"),
+            SQLStr(mod_cols.get("transient", "FALSE")),
+            SQLStr(mod_cols.get("abstract", "FALSE")),
+        ),
+        [model],
+    )
+    [mod_id, mod_label, mod_transient, mod_abstract] = cr.fetchone() or [None, model, False, False]
 
     # remove references
     for ir in indirect_references(cr):
         if ir.company_dependent_comodel:
-            if ir.company_dependent_comodel == "ir.model":
+            if mod_id and ir.company_dependent_comodel == "ir.model":
                 # clean on delete set null
-                cr.execute("SELECT id FROM ir_model WHERE model = %s", [model])
-                [mod_id] = cr.fetchone() or [None]
-                if mod_id:
-                    cr.execute(
-                        format_query(
-                            cr,
-                            """
-                            UPDATE {table}
-                               SET {field} = (
-                                   SELECT jsonb_object_agg(
-                                          key,
-                                          CASE
-                                              WHEN value::int4 = %s THEN NULL
-                                              ELSE value::int4
-                                          END)
-                                     FROM jsonb_each_text({field})
-                                   )
-                             WHERE {field} IS NOT NULL
-                               AND {field} @? %s
-                            """,
-                            table=ir.table,
-                            field=ir.res_id,
-                        ),
-                        [mod_id, "$.* ? (@ == {})".format(mod_id)],
-                    )
+                cr.execute(
+                    format_query(
+                        cr,
+                        """
+                        UPDATE {table}
+                           SET {field} = (
+                               SELECT jsonb_object_agg(
+                                      key,
+                                      CASE
+                                          WHEN value::int4 = %s THEN NULL
+                                          ELSE value::int4
+                                      END)
+                                 FROM jsonb_each_text({field})
+                               )
+                         WHERE {field} IS NOT NULL
+                           AND {field} @? %s
+                        """,
+                        table=ir.table,
+                        field=ir.res_id,
+                    ),
+                    [mod_id, "$.* ? (@ == {})".format(mod_id)],
+                )
             continue
         if ir.table in ("ir_model", "ir_model_fields", "ir_model_data"):
+            continue
+        if ir.res_id and (mod_transient or mod_abstract):
             continue
         ref_model = model_of_table(cr, ir.table)
 
@@ -164,15 +230,10 @@ def remove_model(cr, model, drop_table=True, ignore_m2m=()):
                 cr.execute(query, args + (tuple(ids),))
                 notify = notify or bool(cr.rowcount)
 
-    _remove_import_export_paths(cr, model)
+    if not mod_abstract and not mod_transient:
+        _remove_import_export_paths(cr, model)
+        _rm_refs(cr, model)
 
-    _rm_refs(cr, model)
-
-    cr.execute(
-        "SELECT id, {} FROM ir_model WHERE model=%s".format(get_value_or_en_translation(cr, "ir_model", "name")),
-        [model],
-    )
-    [mod_id, mod_label] = cr.fetchone() or [None, model]
     if mod_id:
         # some required fk are in "ON DELETE SET NULL/RESTRICT".
         for tbl in ["base_action_rule", "base_automation", "google_drive_config"]:
@@ -194,7 +255,7 @@ def remove_model(cr, model, drop_table=True, ignore_m2m=()):
 
         # remove m2m tables
         if ignore_m2m != "*":
-            tables = get_m2m_tables(cr, table_of_model(cr, model))
+            tables = [r[0] for r in get_m2m_on(cr, table_of_model(cr, model))]
             ignore = set(ignore_m2m)
             if tables and column_exists(cr, "ir_model_fields", "relation_table"):
                 cr.execute(
@@ -211,13 +272,15 @@ def remove_model(cr, model, drop_table=True, ignore_m2m=()):
                     affected_fields = cr.fetchall()
                     for field, field_model in affected_fields:
                         remove_field(cr, field_model, field, drop_column=False)
-                    msg = "The following fields have been removed because their related model {} ({}) was removed:\n{}".format(
-                        mod_label, model, "\n".join(" - field {} of model {}".format(*r) for r in affected_fields)
+                    msg = "The following fields have been removed because their related model <b>{}</b> ({}) was removed.".format(
+                        html_escape(mod_label), html_escape(model)
                     )
-                    add_to_migration_reports(
-                        message=msg,
+                    report_with_list(
+                        summary=msg,
+                        data=affected_fields,
+                        columns=("name", "model"),
+                        row_format="field <code>{name}</code> of model <code>{model}</code>",
                         category="Removed Fields",
-                        format="md",
                     )
 
             for table_name in tables:
@@ -233,30 +296,25 @@ def remove_model(cr, model, drop_table=True, ignore_m2m=()):
             ids = tuple(c for (c,) in cr.fetchall())
             cr.execute("DELETE FROM ir_model_data WHERE model = 'ir.model.constraint' AND res_id IN %s", [ids])
 
-        # Drop XML IDs of ir.rule and ir.model.access records that will be cascade-dropped,
+        # Drop XML IDs of ir.rule/ir.model.access/ir.access records that will be cascade-dropped,
         # when the ir.model record is dropped - just in case they need to be re-created
-        cr.execute(
-            """
-                DELETE
-                  FROM ir_model_data x
-                 USING ir_rule a
-                 WHERE x.res_id = a.id
-                   AND x.model = 'ir.rule'
-                   AND a.model_id = %s
-        """,
-            [mod_id],
-        )
-        cr.execute(
-            """
-                DELETE
-                  FROM ir_model_data x
-                 USING ir_model_access a
-                 WHERE x.res_id = a.id
-                   AND x.model = 'ir.model.access'
-                   AND a.model_id = %s
-        """,
-            [mod_id],
-        )
+        for cascade_model in ["ir.access", "ir.rule", "ir.model.access"]:
+            table = table_of_model(cr, cascade_model)
+            if not table_exists(cr, table):
+                continue
+            query = format_query(
+                cr,
+                """
+                    DELETE
+                      FROM ir_model_data x
+                     USING {} a
+                     WHERE x.res_id = a.id
+                       AND x.model = %s
+                       AND a.model_id = %s
+                """,
+                table,
+            )
+            cr.execute(query, [cascade_model, mod_id])
 
         cr.execute("DELETE FROM ir_model WHERE id=%s", (mod_id,))
 

@@ -2,6 +2,7 @@
 
 import ast
 import collections
+import contextlib
 import datetime
 import functools
 import hashlib
@@ -14,14 +15,17 @@ import textwrap
 import uuid
 from contextlib import contextmanager
 from itertools import chain, islice
+from multiprocessing import cpu_count
 
 try:
     from odoo import release
     from odoo.modules.module import get_module_path
+    from odoo.modules.module import get_modules as _get_modules
     from odoo.tools.parse_version import parse_version
 except ImportError:
     from openerp import release
     from openerp.modules.module import get_module_path
+    from openerp.modules.module import get_modules as _get_modules
     from openerp.tools.parse_version import parse_version
 
 if release.major_version == "7.0":
@@ -32,6 +36,7 @@ if release.major_version == "7.0":
         return _parse_version(version.replace("saas~", ""))
 
 
+from .const import ENVIRON
 from .exceptions import MigrationError, SleepyDeveloperError
 
 # python3 shim
@@ -53,6 +58,36 @@ except ImportError:
             return _ast_unparse(n).strip()
     except ImportError:
         ast_unparse = None
+
+__all__ = [
+    "AUTO",
+    "AUTOMATIC",
+    "SelfPrint",
+    "SelfPrintEvalContext",
+    "Sentinel",
+    "chunks",
+    "expand_braces",
+    "get_max_workers",
+    "get_modules",
+    "has_design_themes",
+    "has_enterprise",
+    "import_code_upgrade",
+    "import_script",
+    "literal_replace",
+    "log_chunks",
+    "log_progress",
+    "make_pickleable_callback",
+    "on_CI",
+    "once",
+    "parse_version",
+    "safe_eval",
+    "skippable_cm",
+    "split_osenv",
+    "splitlines",
+    "str2bool",
+    "version_between",
+    "version_gte",
+]
 
 _logger = logging.getLogger(__name__)
 
@@ -84,6 +119,9 @@ def _cached(func):
     return wrapper
 
 
+_lru_cache = getattr(functools, "lru_cache", lambda: lambda lambada: lambada)
+
+
 # copied from odoo as older OpenERP versions doesn't have it
 def str2bool(s, default=None):
     s = unicode(s).lower()
@@ -96,6 +134,16 @@ def str2bool(s, default=None):
     return s in y
 
 
+def get_max_workers():
+    force_max_worker = os.getenv("MAX_WORKER")
+    if force_max_worker:
+        if not force_max_worker.isdigit():
+            raise MigrationError("wrong parameter: MAX_WORKER should be an integer")
+        return int(force_max_worker)
+    return min(8, cpu_count())
+
+
+@_lru_cache()
 def version_gte(version):
     """
     Return whether currently running Odoo version is greater or equal to `version`.
@@ -112,6 +160,7 @@ def version_gte(version):
     return parse_version(release.serie) >= parse_version(version)
 
 
+@_lru_cache()
 def version_between(a, b):
     """
     Return whether currently running Odoo version is in the range `[a,b]`.
@@ -129,6 +178,130 @@ def version_between(a, b):
     if "-" in a + b:
         raise SleepyDeveloperError("version cannot contains dash")
     return parse_version(a) <= parse_version(release.serie) <= parse_version(b)
+
+
+_SOURCE_VERSION = os.getenv("ODOO_UPG_DB_SOURCE_VERSION")
+_TARGET_VERSION = os.getenv("ODOO_UPG_DB_TARGET_VERSION")
+
+
+class once(object):
+    """
+    Run code only once in a version interval during a multi-step upgrade.
+
+    When the upgrade source and target are known (via the ``ODOO_UPG_DB_SOURCE_VERSION`` and
+    ``ODOO_UPG_DB_TARGET_VERSION`` environment variables), this object evaluates to truthy only
+    at the *first* upgrade step whose destination version falls within ``[lower, upper]``. At
+    every other step it evaluates to falsy.
+
+    When the environment variables are absent (e.g. in a single-step or standalone run), the
+    object is truthy when the current version is in the interval ``[lower, upper]``. A ``None``
+    value means unbound. At least one bound must be set.
+
+    It can be used as a plain boolean or as a decorator:
+
+    .. example::
+
+       As a boolean, run a migration only during the first step that reaches Odoo 17:
+
+       .. code-block:: python
+
+          def migrate(cr, version):
+              if util.once("17.0", "18.0"):
+                  util.rename_field(cr, "sale.order", "old_name", "new_name")
+
+       As a decorator, same effect, wrapping the whole function body:
+
+       .. code-block:: python
+
+          @util.once("17.0", "18.0")
+          def migrate(cr, version):
+              util.rename_field(cr, "sale.order", "old_name", "new_name")
+
+    .. note::
+       This is only meaningful in multi-step upgrades, i.e. for ``0.0.0`` scripts or symlinked
+       scripts.
+
+    :param lower: lower bound of the version interval, inclusive. Defaults to the upgrade source
+                  version when ``None``.
+    :type lower: str or None
+    :param upper: upper bound of the version interval, inclusive. Defaults to the upgrade target
+                  version when ``None``.
+    :type upper: str or None
+    :param logger: when set, a message is emitted on each evaluation reporting whether the wrapped
+                   code runs or is skipped at the current version.
+    :type logger: logging.Logger or None
+    """
+
+    def __init__(self, lower, upper, logger=None):
+        self._logger = logger
+
+        # Symlinked scripts could run more than once in the same upgrade step. To ensure single run
+        # we keep the info in ENVIRON.
+        # NOTE: `once` via import_script gets the caller file and line
+        frame = sys._getframe(1)
+        self._key = "{}:{}".format(os.path.realpath(frame.f_code.co_filename), frame.f_lineno)
+
+        # When running locally the env vars may be unset. In CI we do master->master upgrade for the freeze
+        if _SOURCE_VERSION is None or _TARGET_VERSION is None or _SOURCE_VERSION == _TARGET_VERSION:
+            assert lower is not None or upper is not None, "consider a 0.0.0 script instead"
+            if upper is None:  # >= lower
+                self.check = version_gte(lower)
+            elif lower is None:  # <= upper
+                self.check = parse_version(upper)[:2] == parse_version(release.serie)[:2] or not version_gte(upper)
+            else:
+                self.check = version_between(lower, upper)
+            return
+
+        s, t = parse_version(_SOURCE_VERSION), parse_version(_TARGET_VERSION)
+        assert s <= t, "check source and target env vars"
+
+        if lower is not None and upper is not None and parse_version(lower) > parse_version(upper):
+            raise SleepyDeveloperError("invalid interval: lower={!r} > upper={!r}".format(lower, upper))
+        a = s if lower is None else parse_version(lower)
+        b = t if upper is None else parse_version(upper)
+
+        s_maj = int(_SOURCE_VERSION.replace("saas~", "").replace("saas-", "").split(".", 1)[0])
+        t_parts = _TARGET_VERSION.replace("saas~", "").replace("saas-", "").split(".", 1)
+        t_maj = int(t_parts[0])
+        steps = ["{}.0".format(x) for x in range(s_maj + 1, t_maj + 1)]
+        if not steps or steps[-1] != _TARGET_VERSION:
+            steps.append(_TARGET_VERSION)
+        if steps[-1] != "12.0" and "12.0" in steps and "saas~12.3" not in steps:
+            steps.insert(steps.index("12.0") + 1, "saas~12.3")  # historical reasons
+
+        first_step = next((x for x in steps if a <= parse_version(x) <= b), None)
+        if not first_step:
+            self.check = False
+            return
+
+        once_step = parse_version(first_step)[:2]
+        self.check = parse_version(release.serie)[:2] == once_step
+
+    def __nonzero__(self):
+        return self.__bool__()
+
+    def __bool__(self):
+        must_run = self.check and self._key not in ENVIRON["__once_ran"]
+        if must_run:
+            ENVIRON["__once_ran"].add(self._key)
+        if self._logger:
+            op = "run" if must_run else "skip"
+            self._logger.info("%s key, %s once in version %s", self._key, op, release.serie)
+        return must_run
+
+    def __call__(self, func=None):
+        assert callable(func)
+
+        @contextlib.wraps(func)
+        def wrapper(*args, **kwargs):
+            return func(*args, **kwargs) if self else None
+
+        return wrapper
+
+
+@_cached
+def get_modules():
+    return tuple(_get_modules())
 
 
 @_cached
@@ -211,6 +384,8 @@ try:
     import importlib.util
     from pathlib import Path
 
+    import odoo
+
     try:
         import odoo.upgrade
     except ImportError:
@@ -278,6 +453,39 @@ try:
         spec.loader.exec_module(module)
         return module
 
+    def import_code_upgrade(name):
+        """
+        Import a code upgrade script.
+
+        Allow import of `upgrade_code scripts`_ to be used inside upgrade scripts.
+
+        .. _upgrade_code scripts: https://github.com/odoo/odoo/tree/HEAD/odoo/upgrade_code
+
+        :param str name: name of the script to import.
+        """
+        fname = name if name.endswith(".py") else name + ".py"
+        name = fname[:-3]
+        mod_name = "__upg_code_" + hashlib.sha256(name.encode()).hexdigest()
+
+        try:
+            return sys.modules[mod_name]
+        except KeyError:
+            pass
+
+        for path in odoo.__path__:
+            module_path = os.path.join(path, "upgrade_code", fname)
+            if os.path.isfile(module_path):
+                break
+        else:
+            raise ImportError(name)  # noqa: TRY301
+
+        spec = importlib.util.spec_from_file_location(mod_name, module_path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = module
+        spec.loader.exec_module(module)
+        return module
+
+
 except ImportError:
     # python2 version
     import imp
@@ -298,6 +506,9 @@ except ImportError:
         with open(full_path) as fp:
             exec(compile(fp.read(), full_path, "exec"), mod.__dict__)
         return mod
+
+    def import_code_upgrade(name):
+        raise NotImplementedError()
 
 
 @contextmanager
@@ -366,8 +577,13 @@ def chunks(iterable, size, fmt=None):
 
 def log_progress(it, logger, qualifier="elements", size=None, estimate=True, log_hundred_percent=False):
     if size is None:
-        size = len(it)
+        try:  # noqa: SIM105
+            size = len(it)
+        except TypeError:
+            # object of type 'generator' has no len()
+            pass
     t0 = t1 = datetime.datetime.now()
+    i = 0
     for i, e in enumerate(it, 1):
         yield e
         t2 = datetime.datetime.now()
@@ -375,22 +591,30 @@ def log_progress(it, logger, qualifier="elements", size=None, estimate=True, log
         if secs_last > 60 or (log_hundred_percent and i == size and secs_start > 10):
             t1 = datetime.datetime.now()
             tdiff = t2 - t0
-            j = float(i)
-            if estimate:
-                tail = " (total estimated time: %s)" % (datetime.timedelta(seconds=tdiff.total_seconds() * size / j),)
-            else:
-                tail = ""
+            if size is not None:
+                j = float(i)
+                if estimate:
+                    ett = datetime.timedelta(seconds=tdiff.total_seconds() * size / j)
+                    tail = " (total estimated time: {})".format(ett)
+                else:
+                    tail = ""
 
-            logger.info(
-                "[%6.02f%%] %*d/%d %s processed in %s%s",
-                (j / size * 100.0),
-                len(str(size)),
-                i,
-                size,
-                qualifier,
-                tdiff,
-                tail,
-            )
+                logger.info(
+                    "[%6.02f%%] %*d/%d %s processed in %s%s",
+                    (j / size * 100.0),
+                    len(str(size)),
+                    i,
+                    size,
+                    qualifier,
+                    tdiff,
+                    tail,
+                )
+            else:
+                logger.info("[....] %d %s processed in %s", i, qualifier, tdiff)
+
+    if size is None and log_hundred_percent:
+        tdiff = datetime.datetime.now() - t0
+        logger.info("[100%%] %d %s processed in %s", i, qualifier, tdiff)
 
 
 def log_chunks(it, logger, chunk_size, qualifier="items"):

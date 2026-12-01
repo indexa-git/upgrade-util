@@ -1,4 +1,5 @@
 import ast
+import json
 import operator
 import re
 import sys
@@ -6,6 +7,7 @@ import threading
 import unittest
 import uuid
 from ast import literal_eval
+from collections import namedtuple
 from contextlib import contextmanager
 
 from lxml import etree
@@ -25,14 +27,17 @@ except ImportError:
 
 from odoo.addons.base.maintenance.migrations import util
 from odoo.addons.base.maintenance.migrations.testing import UnitTestCase, parametrize
+from odoo.addons.base.maintenance.migrations.util import json as util_json
 from odoo.addons.base.maintenance.migrations.util import snippets
 from odoo.addons.base.maintenance.migrations.util.domains import (
     FALSE_LEAF,
     TRUE_LEAF,
     _adapt_one_domain,
     _model_of_path,
+    _valid_path_to,
 )
 from odoo.addons.base.maintenance.migrations.util.exceptions import MigrationError
+from odoo.addons.base.maintenance.migrations.util.misc import ast_unparse
 
 USE_ORM_DOMAIN = util.misc.version_gte("saas~18.2")
 NOTNOT = () if USE_ORM_DOMAIN else ("!", "!")
@@ -98,18 +103,112 @@ class TestAdaptOneDomain(UnitTestCase):
         cr = self.env.cr
         self.assertEqual(_model_of_path(cr, model, path), expected)
 
+    def test_model_of_path_cache(self):
+        cr = self.env.cr
+        path = ("rate_ids", "company_id", "user_ids", "partner_id", "active", "name")
+        expected = [_model_of_path(cr, "res.currency", path[:i]) for i in range(len(path) + 1)]
+        self.assertEqual(expected[:5], ["res.currency", "res.currency.rate", "res.company", "res.users", "res.partner"])
+        self.assertEqual(expected[5:], [None, None])
+
+        cache = {}
+        self.assertIsNone(_model_of_path(cr, "res.currency", path, cache=cache))
+        # all the prefixes are now known, no need to query the database
+        with mock.patch.object(util.domains, "resolve_model_fields_path", side_effect=AssertionError):
+            for i in range(len(path) + 1):
+                self.assertEqual(_model_of_path(cr, "res.currency", list(path[:i]), cache=cache), expected[i])
+            # unknown path
+            with self.assertRaises(AssertionError):
+                _model_of_path(cr, "res.users", ["partner_id"], cache=cache)
+            # without cache
+            with self.assertRaises(AssertionError):
+                _model_of_path(cr, "res.currency", path)
+
+    def test_adapt_one_domain_path_cache(self):
+        cr = self.env.cr
+        domain = "[('partner_id.user_ids.partner_id.email', '=', 'a'), ('partner_id.email', '=', 'b')]"
+        expected = _adapt_one_domain(cr, ["res.partner"], "email", "courriel", "res.users", domain)
+        self.assertEqual(
+            literal_eval(expected),
+            ["&", ("partner_id.user_ids.partner_id.courriel", "=", "a"), ("partner_id.courriel", "=", "b")],
+        )
+
+        cache = {}
+        self.assertEqual(
+            _adapt_one_domain(cr, ["res.partner"], "email", "courriel", "res.users", domain, path_cache=cache), expected
+        )
+        self.assertEqual(cache["res.users", ("partner_id",)], "res.partner")
+        self.assertEqual(cache["res.users", ("partner_id", "user_ids", "partner_id")], "res.partner")
+
+        # same result, without any query
+        with mock.patch.object(util.domains, "resolve_model_fields_path", side_effect=AssertionError):
+            self.assertEqual(
+                _adapt_one_domain(cr, ["res.partner"], "email", "courriel", "res.users", domain, path_cache=cache),
+                expected,
+            )
+
+    def test_adapt_one_domain_multiple_targets(self):
+        # `res.users` inherits from `res.partner`: both can be adapted at once, each leaf only once.
+        cr = self.env.cr
+        targets = ["res.partner", "res.users"]
+        domain = str(
+            [
+                ("email", "=", "a"),
+                ("partner_id.email", "=", "b"),
+                ("partner_id.user_ids.email", "=", "c"),
+                ("company_id.email", "=", "d"),
+                ("partner_id.user_ids.partner_id.parent_id.email", "=", "e"),
+            ]
+        )
+        expected = [
+            "&",
+            "&",
+            "&",
+            "&",
+            ("courriel", "=", "a"),
+            ("partner_id.courriel", "=", "b"),
+            ("partner_id.user_ids.courriel", "=", "c"),
+            ("company_id.email", "=", "d"),
+            ("partner_id.user_ids.partner_id.parent_id.courriel", "=", "e"),
+        ]
+        for target in [targets, tuple(targets), frozenset(targets)]:
+            new_domain = _adapt_one_domain(cr, target, "email", "courriel", "res.users", domain)
+            self.assertEqual(literal_eval(new_domain), expected)
+
+        # same result as adapting the domain for one model after the other
+        sequential = domain
+        for target in targets:
+            sequential = _adapt_one_domain(cr, [target], "email", "courriel", "res.users", sequential)
+        self.assertEqual(literal_eval(sequential), expected)
+
+        # the adapter is called once per leaf, even when `old` is not renamed
+        adapter = mock.Mock(side_effect=lambda leaf, _or, _neg: ["!", leaf])
+        new_domain = _adapt_one_domain(cr, targets, "email", "email", "res.users", domain, adapter=adapter)
+        self.assertEqual(adapter.call_count, 4)
+        self.assertEqual(new_domain.count("'!'"), 4)
+
+        self.assertIsNone(_adapt_one_domain(cr, ["res.company", "res.country"], "email", "courriel", "res.users", "[]"))
+        self.assertIsNone(_adapt_one_domain(cr, [], "email", "courriel", "res.users", domain))
+
+        # a model name alone is not a valid target, it would be searched as a substring
+        with self.assertRaises(AssertionError):
+            _adapt_one_domain(cr, "res.partner", "email", "courriel", "res.users", domain)
+        with self.assertRaises(AssertionError):
+            _valid_path_to(cr, ["partner_id"], "res.users", "res.partner")
+        self.assertTrue(_valid_path_to(cr, ["partner_id"], "res.users", ["res.partner"]))
+        self.assertFalse(_valid_path_to(cr, ["partner_id"], "res.users", ["res.users"]))
+
     def test_change_no_leaf(self):
         # testing plan: updata path of a domain where the last element is not changed
 
         # no adapter
         domain = [("partner_id.user_id.partner_id.user_id.partner_id", "=", False)]
         match_domain = [("partner_id.friend_id.partner_id.friend_id.partner_id", "=", False)]
-        new_domain = _adapt_one_domain(self.cr, "res.partner", "user_id", "friend_id", "res.users", domain)
+        new_domain = _adapt_one_domain(self.cr, ["res.partner"], "user_id", "friend_id", "res.users", domain)
         self.assertEqual(match_domain, new_domain)
 
         # with adapter, verify it's not called
         new_domain = _adapt_one_domain(
-            self.cr, "res.partner", "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
+            self.cr, ["res.partner"], "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
         )
         self.assertEqual(match_domain, new_domain)
         self.mock_adapter.assert_not_called()
@@ -121,13 +220,13 @@ class TestAdaptOneDomain(UnitTestCase):
         domain = [("partner_id.user_id.partner_id.user_id", "=", False)]
         match_domain = [("partner_id.friend_id.partner_id.friend_id", "=", False)]
 
-        new_domain = _adapt_one_domain(self.cr, "res.partner", "user_id", "friend_id", "res.users", domain)
+        new_domain = _adapt_one_domain(self.cr, ["res.partner"], "user_id", "friend_id", "res.users", domain)
         self.assertEqual(match_domain, new_domain)
 
         # with adapter, verify it's called even if nothing was changed on the path
         self.mock_adapter.return_value = domain  # adapter won't update anything
         new_domain = _adapt_one_domain(
-            self.cr, "res.partner", "user_id", "user_id", "res.users", domain, adapter=self.mock_adapter
+            self.cr, ["res.partner"], "user_id", "user_id", "res.users", domain, adapter=self.mock_adapter
         )  # even if new==old the adapter must be called
         self.mock_adapter.assert_called_once()
         # Ignore `boolean-positional-value-in-call` lint violations in the whole file
@@ -140,7 +239,7 @@ class TestAdaptOneDomain(UnitTestCase):
         match_domain = [("partner_id.friend_id.partner_id.friend_id", "=", False)]
         self.mock_adapter.return_value = domain  # adapter won't update anything
         new_domain = _adapt_one_domain(
-            self.cr, "res.partner", "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
+            self.cr, ["res.partner"], "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
         )
         self.mock_adapter.assert_called_once()
         self.mock_adapter.assert_called_with(domain[0], False, False)
@@ -155,7 +254,7 @@ class TestAdaptOneDomain(UnitTestCase):
         domain = ["&", ("partner_id.user_id", "=", 1), ("name", "=", False)]
         match_domain = ["&", ("partner_id.friend_id", "=", 2), ("name", "=", False)]
         new_domain = _adapt_one_domain(
-            self.cr, "res.partner", "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
+            self.cr, ["res.partner"], "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
         )
         self.mock_adapter.assert_called_with(domain[1], False, False)
         self.assertEqual(match_domain, new_domain)
@@ -165,7 +264,7 @@ class TestAdaptOneDomain(UnitTestCase):
         domain = ["|", ("partner_id.user_id", "=", 1), ("name", "=", False)]
         match_domain = ["|", ("partner_id.friend_id", "=", 2), ("name", "=", False)]
         new_domain = _adapt_one_domain(
-            self.cr, "res.partner", "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
+            self.cr, ["res.partner"], "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
         )
         self.mock_adapter.assert_called_with(domain[1], True, False)
         self.assertEqual(match_domain, new_domain)
@@ -175,7 +274,7 @@ class TestAdaptOneDomain(UnitTestCase):
         domain = ["!", ("partner_id.user_id", "=", 1)]
         match_domain = ["!", ("partner_id.friend_id", "=", 2)]
         new_domain = _adapt_one_domain(
-            self.cr, "res.partner", "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
+            self.cr, ["res.partner"], "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
         )
         self.mock_adapter.assert_called_with(domain[1], False, True)
         self.assertEqual(match_domain, new_domain)
@@ -185,7 +284,7 @@ class TestAdaptOneDomain(UnitTestCase):
         domain = ["|", "!", ("partner_id.user_id", "=", 1), ("name", "=", False)]
         match_domain = ["|", "!", ("partner_id.friend_id", "=", 2), ("name", "=", False)]
         new_domain = _adapt_one_domain(
-            self.cr, "res.partner", "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
+            self.cr, ["res.partner"], "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
         )
         self.mock_adapter.assert_called_with(domain[2], True, True)
         self.assertEqual(match_domain, new_domain)
@@ -195,7 +294,7 @@ class TestAdaptOneDomain(UnitTestCase):
         domain = ["|", "!", ("partner_id.user_id", "=", 1), ("name", "=", False)]
         match_domain = ["|", "!", ("partner_id.friend_id", "=", 2), ("name", "=", False)]
         new_domain = _adapt_one_domain(
-            self.cr, "res.partner", "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
+            self.cr, ["res.partner"], "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
         )
         self.mock_adapter.assert_called_with(domain[2], True, True)
         self.assertEqual(match_domain, new_domain)
@@ -211,7 +310,7 @@ class TestAdaptOneDomain(UnitTestCase):
         domain = ["!", "!", ("partner_id.user_id", "=", 1)]
         match_domain = [*NOTNOT, ("partner_id.friend_id", "=", 2)]
         new_domain = _adapt_one_domain(
-            self.cr, "res.partner", "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
+            self.cr, ["res.partner"], "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
         )
         self.mock_adapter.assert_called_with(term, False, False)
         self.assertEqual(match_domain, new_domain)
@@ -221,7 +320,7 @@ class TestAdaptOneDomain(UnitTestCase):
         domain = ["!", "!", "!", ("partner_id.user_id", "=", 1)]
         match_domain = [*NOTNOT, "!", ("partner_id.friend_id", "=", 2)]
         new_domain = _adapt_one_domain(
-            self.cr, "res.partner", "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
+            self.cr, ["res.partner"], "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
         )
         self.mock_adapter.assert_called_with(term, False, True)
         self.assertEqual(match_domain, new_domain)
@@ -231,7 +330,7 @@ class TestAdaptOneDomain(UnitTestCase):
         domain = ["|", "!", "!", ("partner_id.user_id", "=", 1), ("name", "=", False)]
         match_domain = ["|", *NOTNOT, ("partner_id.friend_id", "=", 2), ("name", "=", False)]
         new_domain = _adapt_one_domain(
-            self.cr, "res.partner", "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
+            self.cr, ["res.partner"], "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
         )
         self.mock_adapter.assert_called_with(term, True, False)
         self.assertEqual(match_domain, new_domain)
@@ -241,7 +340,7 @@ class TestAdaptOneDomain(UnitTestCase):
         domain = ["&", "!", "!", ("partner_id.user_id", "=", 1), ("name", "=", False)]
         match_domain = ["&", *NOTNOT, ("partner_id.friend_id", "=", 2), ("name", "=", False)]
         new_domain = _adapt_one_domain(
-            self.cr, "res.partner", "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
+            self.cr, ["res.partner"], "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
         )
         self.mock_adapter.assert_called_with(term, False, False)
         self.assertEqual(match_domain, new_domain)
@@ -251,7 +350,7 @@ class TestAdaptOneDomain(UnitTestCase):
         domain = ["|", "&", ("partner_id.user_id", "=", 1), ("name", "=", False), ("name", "=", False)]
         match_domain = ["|", "&", ("partner_id.friend_id", "=", 2), ("name", "=", False), ("name", "=", False)]
         new_domain = _adapt_one_domain(
-            self.cr, "res.partner", "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
+            self.cr, ["res.partner"], "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
         )
         self.mock_adapter.assert_called_with(term, False, False)
         self.assertEqual(match_domain, new_domain)
@@ -260,7 +359,7 @@ class TestAdaptOneDomain(UnitTestCase):
         domain = ["&", "|", ("partner_id.user_id", "=", 1), ("name", "=", False), ("name", "=", False)]
         match_domain = ["&", "|", ("partner_id.friend_id", "=", 2), ("name", "=", False), ("name", "=", False)]
         new_domain = _adapt_one_domain(
-            self.cr, "res.partner", "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
+            self.cr, ["res.partner"], "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
         )
         self.mock_adapter.assert_called_with(term, True, False)
         self.assertEqual(match_domain, new_domain)
@@ -269,7 +368,7 @@ class TestAdaptOneDomain(UnitTestCase):
         domain = ["|", "&", "!", ("partner_id.user_id", "=", 1), ("name", "=", False), ("name", "=", False)]
         match_domain = ["|", "&", "!", ("partner_id.friend_id", "=", 2), ("name", "=", False), ("name", "=", False)]
         new_domain = _adapt_one_domain(
-            self.cr, "res.partner", "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
+            self.cr, ["res.partner"], "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
         )
         self.mock_adapter.assert_called_with(term, False, True)
         self.assertEqual(match_domain, new_domain)
@@ -278,7 +377,7 @@ class TestAdaptOneDomain(UnitTestCase):
         domain = ["&", "|", "!", ("partner_id.user_id", "=", 1), ("name", "=", False), ("name", "=", False)]
         match_domain = ["&", "|", "!", ("partner_id.friend_id", "=", 2), ("name", "=", False), ("name", "=", False)]
         new_domain = _adapt_one_domain(
-            self.cr, "res.partner", "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
+            self.cr, ["res.partner"], "user_id", "friend_id", "res.users", domain, adapter=self.mock_adapter
         )
         self.mock_adapter.assert_called_with(term, True, True)
         self.assertEqual(match_domain, new_domain)
@@ -303,7 +402,7 @@ class TestAdaptOneDomain(UnitTestCase):
         self.mock_adapter.return_value = [TRUE_LEAF]
         domain = [(left, "=", False)]
         res = _adapt_one_domain(
-            self.cr, target_model, old, "ignored", model, domain, adapter=self.mock_adapter, force_adapt=True
+            self.cr, [target_model], old, "ignored", model, domain, adapter=self.mock_adapter, force_adapt=True
         )
         self.mock_adapter.assert_called_once()
         self.assertEqual(res, self.mock_adapter.return_value)
@@ -323,7 +422,7 @@ class TestAdaptOneDomain(UnitTestCase):
     )
     def test_dotted_old(self, left, expected, model="res.users"):
         domain = [(left, "=", "test")]
-        new_domain = _adapt_one_domain(self.cr, "res.users", "partner_id.old", "new", model, domain)
+        new_domain = _adapt_one_domain(self.cr, ["res.users"], "partner_id.old", "new", model, domain)
         if expected is not None:
             self.assertEqual(new_domain, [(expected, "=", "test")])
         else:
@@ -334,7 +433,7 @@ class TestAdaptOneDomain(UnitTestCase):
         domain = [("partner_id", "any", [("complete_name", "=", "Odoo")])]
         expected = [("partner_id", "any", [("full_name", "=", "Odoo")])]
 
-        new_domain = _adapt_one_domain(self.cr, "res.partner", "complete_name", "full_name", "res.company", domain)
+        new_domain = _adapt_one_domain(self.cr, ["res.partner"], "complete_name", "full_name", "res.company", domain)
         self.assertEqual(new_domain, expected)
 
         # test it also works recursively
@@ -342,7 +441,7 @@ class TestAdaptOneDomain(UnitTestCase):
         domain = [("partner_id", "any", [("bank_ids", "not any", [(account_number, "like", "S.A.")])])]
         expected = [("partner_id", "any", [("bank_ids", "not any", [("acc_nbr", "like", "S.A.")])])]
 
-        new_domain = _adapt_one_domain(self.cr, "res.partner.bank", account_number, "acc_nbr", "res.company", domain)
+        new_domain = _adapt_one_domain(self.cr, ["res.partner.bank"], account_number, "acc_nbr", "res.company", domain)
         self.assertEqual(new_domain, expected)
 
 
@@ -403,6 +502,144 @@ class TestAdaptDomainView(UnitTestCase):
         self.assertIn("courriel", view_form.arch)
         self.assertIn("courriel", view_search_1.arch)
         self.assertIn("courriel", view_search_2.arch)
+
+    @parametrize(
+        [
+            ("""<search><filter name="f" domain="[('email', '=', 'a')]"/></search>""",),
+            ("""<search><filter name="f" domain='[("email", "=", "a")]'/></search>""",),
+            ("""<search><filter name="f" domain = "[('name', '=', 'a'),\n ('email', '=', 'a')]"/></search>""",),
+            ("""<search><field name="name" filter_domain="[(&quot;email&quot;, '=', self)]"/></search>""",),
+            ("""<form><field name="company_id"/><field name="parent_id" domain="[('email', '=', 'a')]"/></form>""",),
+        ]
+    )
+    def test_adapt_domain_view_attributes(self, arch):
+        cr = self.env.cr
+        view = self.env["ir.ui.view"].create(
+            {"name": "test_adapt_domain_view_attributes", "model": "res.partner", "arch": "<search/>"}
+        )
+        # write the arch as is, the ORM may normalize it
+        if util.column_type(cr, "ir_ui_view", "arch_db") == "jsonb":
+            cr.execute(
+                "UPDATE ir_ui_view SET arch_db = jsonb_build_object('en_US', %s::text) WHERE id = %s", [arch, view.id]
+            )
+        else:
+            cr.execute("UPDATE ir_ui_view SET arch_db = %s WHERE id = %s", [arch, view.id])
+
+        util.adapt_domains(cr, "res.partner", "email", "courriel")
+        util.invalidate(view)
+
+        self.assertNotIn("email", view.arch_db)
+        self.assertIn("courriel", view.arch_db)
+
+    @parametrize([("*",), ((),)])
+    def test_adapt_domains_inherit(self, skip_inherit):
+        # `res.users` inherits from `res.partner`; its domains must be adapted too, unless skipped.
+        cr = self.env.cr
+        # a base version alike the ones of real upgrades, for the inherits to be found
+        base_version = util.parse_version(util.misc.release.series + ".1.3")
+        patch_base_version = mock.patch.dict(util.ENVIRON, {"__base_version": base_version})
+        patch_base_version.start()
+        self.addCleanup(patch_base_version.stop)
+        self.assertIn("res.users", [inh.model for inh in util.for_each_inherit(cr, "res.partner")])
+
+        Filter = self.env["ir.filters"]
+        domains = {
+            "res.partner": "[('email', '=', 'a'), ('user_ids.email', '=', 'b')]",
+            "res.users": "[('email', '=', 'a'), ('partner_id.email', '=', 'b'), ('partner_id.user_ids.email', '=', 'c')]",
+            "res.company": "[('email', '=', 'a'), ('partner_id.email', '=', 'b'), ('user_ids.email', '=', 'c')]",
+        }
+        filters = {
+            model: Filter.create({"name": "test_adapt_domains_inherit", "model_id": model, "domain": domain})
+            for model, domain in domains.items()
+        }
+        view = self.env["ir.ui.view"].create(
+            {
+                "name": "test_adapt_domains_inherit",
+                "model": "res.users",
+                "arch": """\
+                <search>
+                  <filter name="f" domain="[('email', '=', 'a'), ('partner_id.email', '=', 'b')]"/>
+                </search>
+                """,
+            }
+        )
+
+        util.adapt_domains(cr, "res.partner", "email", "courriel", skip_inherit=skip_inherit)
+        util.invalidate(view)
+        for record in filters.values():
+            util.invalidate(record)
+
+        # only adapted when `res.users` is not skipped
+        users_email = "email" if skip_inherit == "*" else "courriel"
+        self.assertEqual(
+            literal_eval(filters["res.partner"].domain),
+            ["&", ("courriel", "=", "a"), ("user_ids." + users_email, "=", "b")],
+        )
+        self.assertEqual(
+            literal_eval(filters["res.users"].domain),
+            [
+                "&",
+                "&",
+                (users_email, "=", "a"),
+                ("partner_id.courriel", "=", "b"),
+                ("partner_id.user_ids." + users_email, "=", "c"),
+            ],
+        )
+        self.assertEqual(
+            literal_eval(filters["res.company"].domain),
+            ["&", "&", ("email", "=", "a"), ("partner_id.courriel", "=", "b"), ("user_ids." + users_email, "=", "c")],
+        )
+        [filter_node] = etree.fromstring(view.arch_db).xpath("//filter")
+        self.assertEqual(
+            literal_eval(filter_node.get("domain")),
+            ["&", (users_email, "=", "a"), ("partner_id.courriel", "=", "b")],
+        )
+
+    @parametrize([("*",), ((),)])
+    @unittest.skipUnless(util.version_gte("17.0"), "`any` operator only supported from Odoo 17")
+    def test_adapt_domains_any_operator(self, skip_inherit):
+        # In `any` sub-domains, the field is not prefixed by the path leading to its model.
+        cr = self.env.cr
+        # a base version alike the ones of real upgrades, for the inherits to be found
+        base_version = util.parse_version(util.misc.release.series + ".1.3")
+        patch_base_version = mock.patch.dict(util.ENVIRON, {"__base_version": base_version})
+        patch_base_version.start()
+        self.addCleanup(patch_base_version.stop)
+
+        Filter = self.env["ir.filters"]
+        domains = {
+            # sub-domain on `res.partner`
+            "res.users": "[('partner_id', 'any', [('email', '=', 'a')])]",
+            # sub-domain on `res.users`, a model inheriting from `res.partner`
+            "res.company": "[('user_ids', 'not any', [('email', '=', 'a')])]",
+            # nested sub-domains
+            "res.currency": "[('rate_ids', 'any', [('company_id', 'any', [('partner_id', 'any', [('email', '=', 'a')])])])]",
+            # sub-domain on another model, should not change
+            "res.country": "[('state_ids', 'any', [('email', '=', 'a')])]",
+            # no sub-domain, should not change
+            "res.bank": "[('email', '=', 'any')]",
+        }
+        filters = {
+            model: Filter.create({"name": "test_adapt_domains_any_operator", "model_id": model, "domain": domain})
+            for model, domain in domains.items()
+        }
+
+        util.adapt_domains(cr, "res.partner", "email", "courriel", skip_inherit=skip_inherit)
+        for record in filters.values():
+            util.invalidate(record)
+
+        # only adapted when `res.users` is not skipped
+        users_email = "email" if skip_inherit == "*" else "courriel"
+        self.assertEqual(literal_eval(filters["res.users"].domain), [("partner_id", "any", [("courriel", "=", "a")])])
+        self.assertEqual(
+            literal_eval(filters["res.company"].domain), [("user_ids", "not any", [(users_email, "=", "a")])]
+        )
+        self.assertEqual(
+            literal_eval(filters["res.currency"].domain),
+            [("rate_ids", "any", [("company_id", "any", [("partner_id", "any", [("courriel", "=", "a")])])])],
+        )
+        self.assertEqual(filters["res.country"].domain, domains["res.country"])
+        self.assertEqual(filters["res.bank"].domain, domains["res.bank"])
 
 
 @unittest.skipUnless(
@@ -528,6 +765,16 @@ class TestRemoveFieldDomains(UnitTestCase):
     def test_remove_field_no_update_references(self):
         domain = [("updated", "=", 0)]
         self._test_remove_field(domain, domain, update_references=False)
+
+    @parametrize([(False, [("added", "=", 0)]), (True, [TRUE_LEAF])])
+    def test_remove_field_related_path(self, remove_target_first, expected):
+        cr = self.env.cr
+        cr.execute(
+            "UPDATE ir_model_fields SET related = 'added' WHERE model = 'base.module.update' AND name = 'updated'"
+        )
+        if remove_target_first:
+            util.remove_field(cr, "base.module.update", "added")
+        self._test_remove_field([("updated", "=", 0)], expected)
 
 
 class TestIrExports(UnitTestCase):
@@ -701,6 +948,38 @@ class TestIterBrowse(UnitTestCase):
         expected = (len(ids) + chunk_size - 1) // chunk_size
         self.assertEqual(write.call_count, expected)
 
+    def test_iter_browse_ids_gen(self):
+        cr = self.env.cr
+        cr.execute("SELECT id FROM res_country")
+        ids = (c for (c,) in cr.fetchall())
+        ids_len = cr.rowcount
+        chunk_size = 10
+
+        res_chunks = list(
+            util.iter_browse(
+                self.env["res.country"], ids, size=ids_len, logger=None, chunk_size=chunk_size, yield_chunks=True
+            )
+        )
+        no_chunks = (ids_len + chunk_size - 1) // chunk_size
+        self.assertEqual(len(res_chunks), no_chunks)
+        self.assertEqual(len(res_chunks[0]), chunk_size)
+
+    def test_iter_browse_ids_query(self):
+        cr = self.env.cr
+        query = "SELECT id FROM res_country"
+        cr.execute(query)
+        ids_len = cr.rowcount
+        chunk_size = 10
+
+        res_chunks = list(
+            util.iter_browse(
+                self.env["res.country"], None, query=query, logger=None, chunk_size=chunk_size, yield_chunks=True
+            )
+        )
+        no_chunks = (ids_len + chunk_size - 1) // chunk_size
+        self.assertEqual(len(res_chunks), no_chunks)
+        self.assertEqual(len(res_chunks[0]), chunk_size)
+
     def test_iter_browse_create_non_empty(self):
         RP = self.env["res.partner"]
         with self.assertRaises(ValueError):
@@ -715,6 +994,33 @@ class TestIterBrowse(UnitTestCase):
         ib = util.iter_browse(RP, [], chunk_size=chunk_size)
         records = ib.create([{"name": name} for name in names], multi=multi)
         self.assertEqual([t.name for t in records], names)
+
+    @parametrize([(True,), (False,)])
+    def test_iter_browse_create_val_gen(self, multi):
+        chunk_size = 2
+        RP = self.env["res.partner"]
+
+        names = [f"Name {i}" for i in range(7)]
+        ib = util.iter_browse(RP, [], chunk_size=chunk_size)
+        records = ib.create(({"name": name} for name in names), size=7, multi=multi)
+        self.assertEqual([t.name for t in records], names)
+
+    @parametrize([(True,), (False,)])
+    def test_iter_browse_create_val_query(self, multi):
+        with db_connect(self.env.cr.dbname).cursor() as cr, mute_logger("odoo.sql_db"):
+            env = api.Environment(cr, SUPERUSER_ID, {})
+            chunk_size = 2
+            RP = env["res.partner"]
+
+            query = "SELECT 'Name ' || i AS name FROM GENERATE_SERIES(0, 6) AS i"
+            ib = util.iter_browse(RP, [], chunk_size=chunk_size)
+            records = ib.create(query=query, multi=multi)
+            names = []
+            for r in records:
+                names.append(r.name)
+                r.unlink()
+
+        self.assertEqual(names, [f"Name {i}" for i in range(7)])
 
     def test_iter_browse_iter_twice(self):
         cr = self.env.cr
@@ -842,9 +1148,7 @@ class TestPG(UnitTestCase):
             # and with links
             (
                 "Go to https://upgrade.odoo.com/?debug=1&version=14.0 and follow the instructions.",
-                '<p>Go to <a href="https://upgrade.odoo.com/?debug=1&amp;version=14.0"'
-                ' target="_blank" rel="noreferrer noopener">https://upgrade.odoo.com/?debug=1&amp;version=14.0</a> and'
-                " follow the instructions.</p>",
+                '<p>Go to <a href="https://upgrade.odoo.com/?debug=1&amp;version=14.0" target="_blank" rel="noreferrer noopener">https://upgrade.odoo.com/?debug=1&amp;version=14.0</a> and follow the instructions.</p>',
             ),
         ]
     )
@@ -942,11 +1246,39 @@ class TestPG(UnitTestCase):
         count += 1
         cr.execute("UPDATE res_partner_category SET id = 10000000 WHERE id = %s", [tid])
 
+        cr.execute(
+            """
+            WITH rp3 AS (
+                SELECT id, row_number() OVER () AS rn
+                  FROM res_partner
+                 LIMIT 3
+            ), rc3 AS (
+                SELECT id, row_number() OVER () AS rn
+                  FROM res_country
+                 LIMIT 3
+            )
+            UPDATE res_partner AS rp
+               SET country_id = rc3.id
+              FROM rp3
+              JOIN rc3
+                ON rp3.rn = rc3.rn
+             WHERE rp.id = rp3.id
+            """,
+        )
+
         qs = util.explode_query_range(cr, "SELECT 1", table="res_partner_category", bucket_size=count)
         self.assertEqual(len(qs), 1)  # one bucket should be enough for all records
 
         qs = util.explode_query_range(cr, "SELECT 1", table="res_partner_category", bucket_size=count - 1)
         self.assertEqual(len(qs), 1)  # 10% rule for second bucket, 1 <= 0.1(count - 1) since count >= 11
+
+        qs = util.explode_query_range(cr, "SELECT 1", table="res_partner", alias="rp", explode_on="country_id")
+        self.assertIn('rp."country_id" IS NOT NULL', qs[0])
+
+        qs = util.explode_query_range(
+            cr, "SELECT 1", table="res_partner", alias="rp", explode_on="country_id", bucket_size=2
+        )
+        self.assertIn('rp."country_id" BETWEEN', qs[0])
 
     def test_parallel_rowcount(self):
         cr = self._get_cr()
@@ -1140,6 +1472,69 @@ class TestPG(UnitTestCase):
         target = util.target_of(cr, "res_partner", "_test_lang_id")
         self.assertEqual(target, ("res_lang", "id", "res_partner__test_lang_id_fkey"))
 
+    def test_get_fk(self):
+        cr = self.env.cr
+
+        # a table nothing points to, and a table that does not exist at all, are
+        # both simply empty -- callers rely on the falsy result, they do not
+        # expect an exception (e.g. `analytic/16.0.1.1/end-migrate.py`)
+        self.assertEqual(util.get_fk(cr, "_test_no_such_table"), [])
+
+        util.create_column(cr, "res_partner", "_test_lang_id", "int4", fk_table="res_lang", on_delete_action="SET NULL")
+
+        fks = util.get_fk(cr, "res_lang", quote_ident=False)
+        self.assertIn(
+            ("res_partner", "_test_lang_id", "res_partner__test_lang_id_fkey", "n"),
+            fks,
+        )
+        # every entry is a 4-tuple (table, column, constraint, on_delete_action)
+        self.assertTrue(all(len(fk) == 4 for fk in fks))
+
+        # `quote_ident` only affects how identifiers are rendered, not which rows
+        # are returned
+        quoted = util.get_fk(cr, "res_lang", quote_ident=True)
+        self.assertEqual(len(quoted), len(fks))
+        self.assertIn(("res_partner", "_test_lang_id", "res_partner__test_lang_id_fkey", "n"), quoted)
+
+    def test_get_fk_quoted_identifiers(self):
+        cr = self.env.cr
+        # identifiers needing quotes must round-trip through `quote_ident=True`
+        cr.execute('CREATE TABLE "_test gf target" (id serial PRIMARY KEY)')
+        cr.execute(
+            """
+            CREATE TABLE "_test gf src" (
+                id serial PRIMARY KEY,
+                "order" integer REFERENCES "_test gf target"(id) ON DELETE CASCADE
+            )
+            """
+        )
+
+        self.assertEqual(
+            util.get_fk(cr, "_test gf target", quote_ident=False),
+            [("_test gf src", "order", "_test gf src_order_fkey", "c")],
+        )
+        self.assertEqual(
+            util.get_fk(cr, "_test gf target", quote_ident=True),
+            [('"_test gf src"', '"order"', '"_test gf src_order_fkey"', "c")],
+        )
+
+    def test_create_column_inferred_type_with_fk(self):
+        cr = self.env.cr
+        self.assertFalse(util.column_exists(cr, "res_partner", "_test_lang_id"))
+
+        with self.assertRaises(ValueError):
+            util.create_column(cr, "res_partner", "_test_lang_id", util.AUTO)
+
+        util.create_column(cr, "res_partner", "_test_lang_id", util.AUTO, fk_table="res_lang")
+
+        self.assertTrue(util.column_exists(cr, "res_partner", "_test_lang_id"))
+        expected_type = util.column_type(cr, "res_lang", "id")
+        actual_type = util.column_type(cr, "res_partner", "_test_lang_id")
+        self.assertEqual(actual_type, expected_type)
+
+        target = util.target_of(cr, "res_partner", "_test_lang_id")
+        self.assertEqual(target, ("res_lang", "id", "res_partner__test_lang_id_fkey"))
+
     def test_ColumnList(self):
         cr = self.env.cr
 
@@ -1181,10 +1576,62 @@ class TestPG(UnitTestCase):
         self.assertEqual("res_groups_res_users_rel", auto_generated_m2m_table_name)
         self.assertTrue(util.table_exists(cr, auto_generated_m2m_table_name))
 
+    def test_get_m2m_on(self):
+        cr = self.env.cr
+
+        cr.execute(
+            """
+            CREATE TABLE _upg_test_m2m_main (id serial PRIMARY KEY);
+            CREATE TABLE _upg_test_m2m_other (id serial PRIMARY KEY);
+
+            -- a typical, valid m2m table
+            CREATE TABLE _upg_test_m2m_rel (
+                main_id int REFERENCES _upg_test_m2m_main,
+                other_id int REFERENCES _upg_test_m2m_other
+            );
+
+            -- a self-referencing m2m table
+            CREATE TABLE _upg_test_m2m_self_rel (
+                other_main_id int REFERENCES _upg_test_m2m_main,
+                main_id int REFERENCES _upg_test_m2m_main
+            );
+
+            -- m2m table whose columns are covered by more than one FK constraint
+            CREATE TABLE _upg_test_m2m_dup_rel (
+                main_id int REFERENCES _upg_test_m2m_main,
+                other_id int REFERENCES _upg_test_m2m_other
+            );
+            ALTER TABLE _upg_test_m2m_dup_rel
+                  ADD CONSTRAINT _upg_test_m2m_dup_rel_main_id_fkey2
+                      FOREIGN KEY (main_id) REFERENCES _upg_test_m2m_main,
+                  ADD CONSTRAINT _upg_test_m2m_dup_rel_other_id_fkey2
+                      FOREIGN KEY (other_id) REFERENCES _upg_test_m2m_other;
+
+            -- m2m table that once had a third column
+            CREATE TABLE _upg_test_m2m_dropped_rel (
+                main_id int REFERENCES _upg_test_m2m_main,
+                other_id int REFERENCES _upg_test_m2m_other,
+                gone int
+            );
+            ALTER TABLE _upg_test_m2m_dropped_rel DROP COLUMN gone;
+            """
+        )
+
+        self.assertEqual(
+            sorted(util.get_m2m_on(cr, "_upg_test_m2m_main")),
+            [
+                ("_upg_test_m2m_dropped_rel", "main_id", "other_id", "_upg_test_m2m_other"),
+                ("_upg_test_m2m_dup_rel", "main_id", "other_id", "_upg_test_m2m_other"),
+                ("_upg_test_m2m_rel", "main_id", "other_id", "_upg_test_m2m_other"),
+                # self-referencing m2m tables are returned once, with their columns sorted alphabetically
+                ("_upg_test_m2m_self_rel", "main_id", "other_main_id", "_upg_test_m2m_main"),
+            ],
+        )
+
     def test_rename_m2m(self):
         cr = self.env.cr
 
-        self.env["ir.model"].create({"model": "x_new.model", "name": "Custom test model"})
+        new_model_id = self.env["ir.model"].create({"model": "x_new.model", "name": "Custom test model"}).id
         manual_model_id = self.env["ir.model"].create({"model": "x_manual.model", "name": "Manual model"}).id
 
         field_regular = self.env["ir.model.fields"].create(
@@ -1208,7 +1655,23 @@ class TestPG(UnitTestCase):
         old_regular_table = field_regular.relation_table
         old_custom_table = field_custom.relation_table
 
-        util.pg_rename_table(cr, "x_new_model", "new_special_model")
+        # self-referencing m2m field
+        old_self_table = "x_x_new_model_x_new_model_rel"
+        old_self_column1 = "x_new_model_id"
+        old_self_column2 = "x_new_model_id_other"
+        field_self = self.env["ir.model.fields"].create(
+            {
+                "name": "x_m2m_field_self",
+                "ttype": "many2many",
+                "model_id": new_model_id,
+                "relation": "x_new.model",
+                "relation_table": old_self_table,
+                "column1": old_self_column1,
+                "column2": old_self_column2,
+            }
+        )
+
+        util.rename_table(cr, "x_new_model", "new_special_model")
         util.update_m2m_tables(cr, "x_new_model", "new_special_model")
         util.invalidate(field_regular)
 
@@ -1220,6 +1683,13 @@ class TestPG(UnitTestCase):
         self.assertTrue(util.table_exists(cr, new_regular_table))
         self.assertTrue(util.table_exists(cr, old_custom_table))
         self.assertFalse(util.table_exists(cr, old_regular_table))
+
+        # self-referencing m2m fields have neither relation table nor columns renamed
+        self.assertEqual(field_self.relation_table, old_self_table)
+        self.assertEqual(field_self.column1, old_self_column1)
+        self.assertEqual(field_self.column2, old_self_column2)
+        self.assertTrue(util.table_exists(cr, old_self_table))
+        self.assertFalse(util.table_exists(cr, "x_new_special_model_x_new_model_rel"))
 
 
 class TestORM(UnitTestCase):
@@ -1234,13 +1704,17 @@ class TestORM(UnitTestCase):
 
 
 class TestField(UnitTestCase):
+    @unittest.skipUnless(
+        util.version_gte("saas~13.5"),
+        "test rely on `res_country.state_required` field added in saas~13.5",
+    )
     def test_invert_boolean_field(self):
         cr = self.env.cr
 
         with self.assertRaises(ValueError):
             util.invert_boolean_field(cr, "res.partner", "name", "nom")
 
-        model, old_name, new_name = "ir.model.access", "perm_unlink", "perm_delete"
+        model, old_name, new_name = "res.country", "state_required", "needs_state"
         table = util.table_of_model(cr, model)
 
         fltr = self.env["ir.filters"].create(
@@ -1319,6 +1793,33 @@ class TestField(UnitTestCase):
             new_default = self.env["ir.values"].get_default("res.partner", "lang")
 
         self.assertEqual(new_default, "en_US")
+
+    def test_remove_field_attachments(self):
+        cr = self.env.cr
+        cr.execute(
+            """
+            INSERT INTO ir_attachment (name, type, res_model, res_id, res_field)
+                 VALUES ('bin', 'binary', 'res.partner', 1, 'x_upg_bin'),
+                        ('kept', 'binary', 'res.partner', 1, 'x_upg_kept'),
+                        ('other', 'binary', 'res.partner', 1, NULL)
+              RETURNING id
+            """
+        )
+        ids = [id for (id,) in cr.fetchall()]
+
+        explode = mock.patch.object(util.fields, "explode_query_range", wraps=util.fields.explode_query_range)
+        with explode as explode_mock, mock.patch.object(cr, "commit", lambda: ...):
+            # no attachment for this field: the whole table must not be scanned
+            util.remove_field(cr, "res.partner", "x_upg_none")
+            self.assertFalse(explode_mock.called)
+
+            util.remove_field(cr, "res.partner", "x_upg_bin")
+            self.assertTrue(explode_mock.called)
+
+        util.remove_field(cr, "res.partner", "x_upg_kept", keep_as_attachments=True)
+
+        cr.execute("SELECT name, res_field FROM ir_attachment WHERE id IN %s", [tuple(ids)])
+        self.assertEqual(dict(cr.fetchall()), {"kept": None, "other": None})
 
     @unittest.skipIf(not util.version_gte("saas~17.5"), "Company dependent fields are stored as jsonb since saas~17.5")
     def test_convert_field_to_company_dependent(self):
@@ -1453,6 +1954,33 @@ class TestInherit(UnitTestCase):
         cr = self.env.cr
         result = sorted(util.inherit_parents(cr, model))
         self.assertEqual(result, sorted(expected))
+
+    def test_inherit_children(self):
+        cr = self.env.cr
+        data = {
+            "a": ["b", "c", "d"],
+            "b": ["d", "e"],
+            "d": ["f"],
+            "e": ["a"],  # cycle
+        }
+        inheritance_data = {
+            parent: [
+                util._inherit.Inherit(model=child, born=util.parse_version("7.0"), dead=None, via=None)
+                for child in children
+            ]
+            for parent, children in data.items()
+        }
+        with mock.patch.object(util.inherit, "_get_inheritance_data", return_value=inheritance_data):
+            # same order as a recursive traversal, without duplicates, nor the model itself
+            self.assertEqual(list(util.inherit_children(cr, "a")), ["b", "d", "f", "e", "c"])
+            self.assertEqual(list(util.inherit_children(cr, "d")), ["f"])
+            self.assertEqual(list(util.inherit_children(cr, "f")), [])
+            self.assertEqual(list(util.inherit_children(cr, "a", skip="*")), [])
+            # the children of skipped models are only found if reachable via another model
+            self.assertEqual(list(util.inherit_children(cr, "a", skip=["b"])), ["c", "d", "f"])
+            self.assertEqual(list(util.inherit_children(cr, "a", skip=["d"])), ["b", "e", "c"])
+
+        self.assertIn("res.users", util.inherit_children(cr, "res.partner"))
 
     def test_direct_inherit_parents(self):
         cr = self.env.cr
@@ -1652,6 +2180,9 @@ class TestRecords(UnitTestCase):
         # reset all fields on a <template>
         template_xmlid = "base.contact_name"
         record = self.env.ref(template_xmlid)
+        children = record.inherit_children_ids.filtered(lambda v: v.active)
+        children.write({"active": False})
+        self.addCleanup(children.write, {"active": True})
         non_xpath = etree.XPath("/non")
         data_after = {"name": "42", "arch_db": "<non>sense</non>"}
         data_before = {key: record[key] for key in data_after}
@@ -1712,6 +2243,27 @@ class TestRecords(UnitTestCase):
             for fname, value in field_to_value.items():
                 self.assertEqual(template_record.with_context(lang=lang)[fname], value)
 
+    def test_update_record_translations_from_xml_without_write_metadata(self):
+        # reset translations of a <record> while keeping its write metadata untouched
+        be_lang = self.env["res.lang"].with_context(active_test=False).search([("code", "=", "fr_BE")])
+        be_lang.write({"active": True})
+
+        xmlid = "base.res_partner_industry_A"
+        record = self.env.ref(xmlid).with_context(lang=be_lang.code)
+        util.update_record_from_xml(self.env.cr, xmlid, reset_translations=True)
+        util.invalidate(record)
+        name_before = record.name
+
+        record.write({"name": "42"})
+        self.assertEqual(record.name, "42")
+        util.flush(record)
+        util.invalidate(record)
+
+        util.update_record_from_xml(self.env.cr, xmlid, reset_write_metadata=False, reset_translations={"name"})
+        util.invalidate(record)
+
+        self.assertEqual(record.name, name_before)
+
     def test_update_record_from_xml__from_module(self):
         cr = self.env.cr
         if not util.module_installed(cr, "mail"):
@@ -1754,11 +2306,75 @@ class TestRecords(UnitTestCase):
         util.flush(usd)
         util.invalidate(usd)
 
-        util.update_record_from_xml(cr, xmlid, fields=("symbol"))
+        util.update_record_from_xml(cr, xmlid, fields=["symbol"])
         util.invalidate(usd)
 
         self.assertEqual(usd.symbol, "$")
         self.assertEqual(usd.name, "XXX")
+
+    def test_update_record_from_xml__fields_not_in_xml(self):
+        cr = self.env.cr
+        eur_xmlid = "base.EUR"
+
+        eur = self.env.ref(eur_xmlid)
+        eur.write({"position": "before", "symbol": "¤"})
+        util.flush(eur)
+        util.invalidate(eur)
+
+        util.update_record_from_xml(cr, eur_xmlid, fields=["position", "symbol"])
+        util.invalidate(eur)
+
+        self.assertEqual(eur.position, "after")  # default = "after", not in <record>
+        self.assertEqual(eur.symbol, "€")  # no default, restore <record> value
+
+        pubuser_xmlid = "base.public_user"
+
+        pubuser = self.env.ref(pubuser_xmlid)
+        pubuser.write({"active": True})
+        util.flush(pubuser)
+        util.invalidate(pubuser)
+
+        util.update_record_from_xml(cr, pubuser_xmlid, fields=["active"])
+        util.invalidate(pubuser)
+
+        self.assertFalse(pubuser.active)  # default = True, False in <record>
+
+    def test_update_record_from_xml_cache(self):
+        cr = self.env.cr
+        xmlid = "base.action_attachment"
+
+        record_id = util.ref(cr, xmlid)
+        query = "SELECT name FROM ir_act_window WHERE id = %s"
+        if util.column_type(cr, "ir_act_window", "name") == "jsonb":
+            query = "SELECT name->>'en_US' FROM ir_act_window WHERE id = %s"
+
+        cr.execute(query, [record_id])
+        original = cr.fetchone()[0]
+
+        # Load, SQL update, then load shouldn't skip the last load override
+        util.update_record_from_xml(cr, xmlid)
+        cr.execute("""UPDATE ir_act_window SET name = '{"en_US": "hack"}' WHERE id = %s""", [record_id])
+        util.update_record_from_xml(cr, xmlid)
+
+        # Ensure last load restored the value
+
+        cr.execute(query, [record_id])
+        self.assertEqual(cr.fetchone()[0], original)
+
+    def test_update_record_from_xml_resets_arch_fs_noupdate(self):
+        cr = self.env.cr
+        xmlid = "base.contact_name"
+
+        view = self.env["ir.ui.view"].browse(util.ref(cr, xmlid))
+
+        original_arch_fs = view.arch_fs
+        view.arch_fs = False
+        util.flush(view)
+
+        util.update_record_from_xml(cr, xmlid)
+        util.invalidate(view)
+
+        self.assertEqual(original_arch_fs, view.arch_fs)
 
     def test_ensure_xmlid_match_record(self):
         cr = self.env.cr
@@ -2007,6 +2623,20 @@ class TestRecords(UnitTestCase):
         self.assertTrue(cat_2.exists())
         self.assertFalse(cat_3.exists())
 
+    def test_add_view(self):
+        cr = self.env.cr
+        arch = '<form><field name="name"/></form>'
+        view_id = util.add_view(cr, "test_add_view", "res.partner", "form", arch)
+        self.assertTrue(view_id)
+        cr.execute(
+            "SELECT name, model, type FROM ir_ui_view WHERE id = %s",
+            [view_id],
+        )
+        name, model, view_type = cr.fetchone()
+        self.assertEqual(name, "test_add_view")
+        self.assertEqual(model, "res.partner")
+        self.assertEqual(view_type, "form")
+
 
 class TestEditView(UnitTestCase):
     @parametrize(
@@ -2165,7 +2795,7 @@ class TestMisc(UnitTestCase):
             ]
         ]
     )
-    @unittest.skipUnless(util.ast_unparse is not None, "`ast.unparse` available from Python3.9")
+    @unittest.skipUnless(ast_unparse is not None, "`ast.unparse` available from Python3.9")
     def test_SelfPrint_prepare(self, value, expected):
         replaced_value, ctx = util.SelfPrintEvalContext.preprocess(value)
         evaluated = util.safe_eval(replaced_value, ctx)
@@ -2214,7 +2844,7 @@ class TestMisc(UnitTestCase):
             ),
         ]
     )
-    @unittest.skipUnless(util.ast_unparse is not None, "`ast.unparse` available from Python3.9")
+    @unittest.skipUnless(ast_unparse is not None, "`ast.unparse` available from Python3.9")
     def test_literal_replace(self, orig, expected, old_unparse_fallback=None):
         repl = util.literal_replace(
             orig,
@@ -2230,7 +2860,7 @@ class TestMisc(UnitTestCase):
         else:
             self.assertEqual(repl, expected)
 
-    @unittest.skipUnless(util.ast_unparse is not None, "`ast.unparse` available from Python3.9")
+    @unittest.skipUnless(ast_unparse is not None, "`ast.unparse` available from Python3.9")
     @mute_logger(util.misc._logger.name)
     def test_literal_replace_error(self):
         # this shouldn't raise a syntax error
@@ -2248,7 +2878,7 @@ class TestMisc(UnitTestCase):
             ("1 <  2 <3, x or z  and y   or x", "1<2<3,x or z and y or x"),
         ]
     )
-    @unittest.skipUnless(util.ast_unparse is not None, "`ast.unparse` available from Python3.9")
+    @unittest.skipUnless(ast_unparse is not None, "`ast.unparse` available from Python3.9")
     def test_literal_replace_full(self, text, orig):
         # check each grammar piece
         repl = util.literal_replace(text, {orig: "gone"})
@@ -2259,7 +2889,7 @@ class TestMisc(UnitTestCase):
         repl = util.literal_replace(text, {orig: "gone"})
         self.assertEqual(text, repl)
 
-    @unittest.skipUnless(util.ast_unparse is not None, "`ast.unparse` available from Python3.9")
+    @unittest.skipUnless(ast_unparse is not None, "`ast.unparse` available from Python3.9")
     def test_literal_replace_callable(self):
         def adapter(node):
             return ast.parse("this.get('{}')".format(node.attr), mode="eval").body
@@ -2277,7 +2907,7 @@ class TestMisc(UnitTestCase):
             ],
         )
 
-    @unittest.skipUnless(util.ast_unparse is not None, "`ast.unparse` available from Python3.9")
+    @unittest.skipUnless(ast_unparse is not None, "`ast.unparse` available from Python3.9")
     @unittest.skipUnless(hasattr(ast, "Constant"), "`ast.Constant` available from Python3.6")
     def test_literal_replace_callable2(self):
         def adapter2(node):
@@ -2299,9 +2929,7 @@ class TestMisc(UnitTestCase):
         self.assertIn(repl, ["16 / 42 or y == 42", "((16 / 42) or (y == 42))"])
 
         def adapter4(node):
-            return ast.parse(
-                "{}.get({})".format(util.ast_unparse(node.value), util.ast_unparse(node.slice)), mode="eval"
-            ).body
+            return ast.parse("{}.get({})".format(ast_unparse(node.value), ast_unparse(node.slice)), mode="eval").body
 
         repl = util.literal_replace(
             "  x[ 'a' ]+y[b   ] -  z[None]",
@@ -2314,7 +2942,7 @@ class TestMisc(UnitTestCase):
         # Check with fallback for older unparse
         self.assertIn(repl, ["x.get('a') + y.get(b) - z.get(None)", "((x.get('a') + y.get(b)) - z.get(None))"])
 
-    @unittest.skipUnless(util.ast_unparse is not None, "`ast.unparse` available from Python3.9")
+    @unittest.skipUnless(ast_unparse is not None, "`ast.unparse` available from Python3.9")
     @unittest.skipUnless(hasattr(ast, "Constant"), "`ast.Constant` available from Python3.6")
     def test_literal_replace_wildcards(self):
         repl = util.literal_replace(
@@ -2351,9 +2979,9 @@ class TestMisc(UnitTestCase):
             (ast.Tuple([util.literal_replace.WILDCARD], None), "(*,)"),
         ]
     )
-    @unittest.skipUnless(util.ast_unparse is not None, "`ast.unparse` available from Python3.9")
+    @unittest.skipUnless(ast_unparse is not None, "`ast.unparse` available from Python3.9")
     def test_literal_replace_wildcard_unparse(self, orig, expected, old_unparse_fallback=None):
-        res = util.ast_unparse(orig)
+        res = ast_unparse(orig)
         if old_unparse_fallback:
             self.assertIn(res, [expected, old_unparse_fallback])
         else:
@@ -2362,6 +2990,245 @@ class TestMisc(UnitTestCase):
 
 def not_doing_anything_converter(el):
     return True
+
+
+class TestOnce(UnitTestCase):
+    @classmethod
+    def setUpClass(cls):
+        util.version_gte.cache_clear()
+        util.version_between.cache_clear()
+        return super().setUpClass()
+
+    def setUp(self):
+        super().setUp()
+        # `once` records fired call-sites in this shared store; each test (and each parametrized
+        # case, which reuses the same source line as a key) must start from a clean slate.
+        once_ran = util.ENVIRON["__once_ran"]
+        once_ran.clear()
+        self.addCleanup(once_ran.clear)
+        self.addCleanup(util.version_gte.cache_clear)
+        self.addCleanup(util.version_between.cache_clear)
+
+    # Each case: (source, lower, upper, steps_and_expected)
+    # source: the DB version before the upgrade starts target is inferred as the last step in steps_and_expected
+    # steps_and_expected: list of (series, expected), the steps visited in order.
+    # Exactly one step should be truthy (the first step whose dest lands in [lower, upper]);
+    # all others falsy. No-intersection cases have all falsy.
+    @parametrize(
+        [
+            # Default interval: fire on first step after source
+            ("16.0", None, None, [("17.0", True), ("18.0", False)]),
+            ("16.2", None, None, [("17.0", True), ("18.0", False)]),
+            ("saas~16.3", None, None, [("17.0", True), ("18.0", False)]),
+            ("16.0", None, None, [("17.0", True)]),
+            # Source minor to target minor across a major: first major .0 fires
+            ("18.4", None, None, [("19.0", True), ("saas~19.3", False)]),
+            ("saas~18.2", None, None, [("19.0", True)]),
+            # Same-major minor-to-minor: single step, fires
+            ("saas~19.0", None, None, [("saas~19.3", True)]),
+            ("saas~19.1", None, None, [("saas~19.3", True)]),
+            # Explicit interval covering the first step
+            ("16.0", "17.0", "18.0", [("17.0", True), ("18.0", False)]),
+            ("16.0", "17.0", None, [("17.0", True), ("18.0", False)]),
+            # Open lower bound defaults to the source version: first step still fires
+            ("16.0", None, "18.0", [("17.0", True), ("18.0", False)]),
+            # Explicit interval starting mid-path
+            ("16.0", "18.0", "18.0", [("17.0", False), ("18.0", True)]),
+            ("16.0", "17.0", "18.0", [("17.0", True), ("18.0", False), ("19.0", False)]),
+            ("16.0", "17.0", "19.0", [("17.0", True), ("18.0", False), ("19.0", False)]),
+            ("16.0", "saas~17.2", None, [("17.0", False), ("18.0", True), ("19.0", False)]),
+            (
+                "16.0",
+                "saas~17.2",
+                "saas~18.4",
+                [("17.0", False), ("18.0", True), ("19.0", False), ("saas~19.3", False)],
+            ),
+            ("16.0", "17.0", "saas~18.4", [("17.0", True), ("18.0", False), ("19.0", False), ("saas~19.3", False)]),
+            ("18.4", "saas~19.0", "saas~19.3", [("19.0", True), ("saas~19.3", False)]),
+            ("saas~18.2", "saas~18.2", "saas~19.3", [("19.0", True), ("saas~19.3", False)]),
+            ("saas~16.3", "saas~16.3", "18.0", [("17.0", True), ("18.0", False)]),
+            # saas~12.3 mandatory stopover: it is an extra step between 12.0 and 13.0
+            ("10.0", None, None, [("11.0", True), ("12.0", False), ("saas~12.3", False), ("13.0", False)]),
+            ("11.0", None, None, [("12.0", True), ("saas~12.3", False), ("13.0", False)]),
+            ("11.0", "saas~12.3", "saas~12.3", [("12.0", False), ("saas~12.3", True), ("13.0", False)]),
+            ("11.0", "12.0", "saas~12.3", [("12.0", True), ("saas~12.3", False), ("13.0", False)]),
+            ("10.0", "saas~12.3", "13.0", [("11.0", False), ("12.0", False), ("saas~12.3", True), ("13.0", False)]),
+            # Interval entirely outside the upgrade path: never fire
+            ("16.0", "saas~17.2", "saas~17.4", [("17.0", False), ("18.0", False)]),
+            ("16.0", "18.0", "19.0", [("17.0", False)]),
+            # An open bound (None) may fall outside the [source, target] window: the other bound then
+            # defaults to a version on the wrong side of it.
+            # Lower bound after the target, the whole path is before the interval.
+            ("16.0", "saas~19.4", None, [("17.0", False), ("18.0", False), ("19.0", False)]),
+            # Same, for an intermediate step of that upgrade, run with its own source/target.
+            ("16.0", "saas~19.4", None, [("17.0", False)]),
+            ("17.0", "saas~19.4", None, [("18.0", False)]),
+            # Upper bound before the source, the whole path is after the interval.
+            ("18.0", None, "17.0", [("19.0", False)]),
+            ("saas~18.2", None, "saas~17.4", [("19.0", False), ("saas~19.3", False)]),
+        ]
+    )
+    def test_once(self, source, lower, upper, steps_and_expected):
+        target = steps_and_expected[-1][0]
+        with mock.patch.object(util.misc, "_SOURCE_VERSION", source), mock.patch.object(
+            util.misc, "_TARGET_VERSION", target
+        ):
+            calls = set()
+            for series, expected in steps_and_expected:
+                util.version_gte.cache_clear()
+                util.version_between.cache_clear()
+                with mock.patch.object(util.misc.release, "serie", series):  # "serie" is an old typo  # noqa: TYPOS
+                    msg = "series={!r} source={!r} target={!r} once({!r}, {!r})".format(
+                        series, source, target, lower, upper
+                    )
+
+                    o = util.once(lower, upper)
+                    self.assertEqual(bool(o), expected, msg)
+
+                    calls.clear()
+
+                    @util.once(lower, upper)
+                    def action():
+                        calls.add(1)
+
+                    action()
+                    self.assertEqual(calls, {1} if expected else set(), "decorator: " + msg)
+
+    # When source/target are unknown (env vars unset) or equal (master->master freeze), `once`
+    # cannot rely on the step path. It falls back to evaluating the interval against the currently
+    # running series, with an open bound (``None``) meaning unbounded on that side. At least one
+    # bound must be set.
+    # Each case: (lower, upper, series, expected)
+    @parametrize(
+        [
+            # Bounded interval [lower, upper]: truthy iff series in range (inclusive)
+            ("17.0", "18.0", "16.0", False),
+            ("17.0", "18.0", "17.0", True),
+            ("17.0", "18.0", "saas~17.4", True),
+            ("17.0", "18.0", "18.0", True),
+            ("17.0", "18.0", "saas~18.1", False),
+            ("17.0", "18.0", "19.0", False),
+            ("saas~17.2", "saas~18.4", "17.0", False),
+            ("saas~17.2", "saas~18.4", "saas~17.2", True),
+            ("saas~17.2", "saas~18.4", "18.0", True),
+            ("saas~17.2", "saas~18.4", "saas~18.4", True),
+            ("saas~17.2", "saas~18.4", "saas~18.5", False),
+            # Open upper bound (>= lower): truthy iff series >= lower
+            ("18.0", None, "17.0", False),
+            ("18.0", None, "saas~17.4", False),
+            ("18.0", None, "18.0", True),
+            ("18.0", None, "saas~18.4", True),
+            ("18.0", None, "19.0", True),
+            ("saas~18.2", None, "18.0", False),
+            ("saas~18.2", None, "saas~18.2", True),
+            ("saas~18.2", None, "saas~18.4", True),
+            # Open lower bound (<= upper): truthy iff series <= upper (upper match is at major.minor)
+            (None, "18.0", "17.0", True),
+            (None, "18.0", "saas~17.5", True),
+            (None, "18.0", "18.0", True),
+            (None, "18.0", "saas~18.4", False),
+            (None, "18.0", "19.0", False),
+            (None, "saas~18.4", "saas~18.4", True),
+            (None, "saas~18.4", "saas~18.3", True),
+            (None, "saas~18.4", "saas~18.5", False),
+        ]
+    )
+    def test_once_no_step_path(self, lower, upper, series, expected):
+        # The unset-env and equal-source/target cases share the same fallback code path; check both.
+        calls = set()
+        for source, target in ((None, None), ("saas~19.4", "saas~19.4")):
+            # Each iteration is an independent scenario; reset the shared once-dedup store so the
+            # call-site below is not considered already-fired from the previous iteration.
+            util.ENVIRON["__once_ran"].clear()
+            util.version_gte.cache_clear()
+            util.version_between.cache_clear()
+            with mock.patch.object(util.misc, "_SOURCE_VERSION", source), mock.patch.object(
+                util.misc, "_TARGET_VERSION", target
+            ), mock.patch.object(util.misc.release, "serie", series):  # "serie" is an old typo  # noqa: TYPOS
+                msg = "src={!r} series={!r} once({!r}, {!r})".format(source, series, lower, upper)
+
+                o = util.once(lower, upper)
+                self.assertEqual(bool(o), expected, msg)
+
+                calls.clear()
+
+                @util.once(lower, upper)
+                def action():
+                    calls.add(1)
+
+                action()
+                self.assertEqual(calls, {1} if expected else set(), "decorator: " + msg)
+
+    def test_once_requires_a_bound_without_step_path(self):
+        # Without a step path there is no source/target to default an open bound to, so passing
+        # neither bound is an error. Rejected in both the unset-env and equal-source/target contexts.
+        for source, target in ((None, None), ("saas~19.4", "saas~19.4")):
+            with mock.patch.object(util.misc, "_SOURCE_VERSION", source), mock.patch.object(
+                util.misc, "_TARGET_VERSION", target
+            ), self.assertRaises(AssertionError, msg="src={!r} target={!r}".format(source, target)):
+                util.once(None, None)
+
+    def test_once_consumed_after_first_evaluation(self):
+        # A script may be symlinked more than once in the same major version. A truthy `once`
+        # instance must fire only on the *first* evaluation; any further evaluation of the same
+        # instance is falsy, so the guarded code never runs twice on the same step.
+        # Use a step path that makes `once` truthy at the current series.
+        with mock.patch.object(util.misc, "_SOURCE_VERSION", "16.0"), mock.patch.object(
+            util.misc, "_TARGET_VERSION", "18.0"
+        ), mock.patch.object(util.misc.release, "serie", "17.0"):  # "serie" is an old typo  # noqa: TYPOS
+            # As a boolean: first shot truthy, subsequent shots falsy.
+            o = util.once("17.0", "18.0")
+            self.assertTrue(bool(o), "first evaluation should fire")
+            self.assertFalse(bool(o), "second evaluation must be consumed")
+            self.assertFalse(bool(o), "still falsy on further evaluations")
+
+            # As a decorator: the wrapped function runs only on the first call.
+            calls = []
+
+            @util.once("17.0", "18.0")
+            def action():
+                calls.append(1)
+
+            action()
+            action()
+            action()
+            self.assertEqual(calls, [1], "decorator body must run only once across repeated calls")
+
+            # A *falsy* instance stays falsy and never runs (and consumption keeps it falsy).
+            never = util.once("19.0", "saas~19.3")
+            self.assertFalse(bool(never))
+            self.assertFalse(bool(never))
+
+    def test_once_deduped_across_instances_in_same_step(self):
+        # The real symlink case: the same script runs several times in one step, each run building
+        # a *fresh* `once` object. They share a call-site (same file + line), so only the first must
+        # fire. `make` returns a new instance from a single source line, mimicking repeated runs.
+        def make():
+            return util.once("17.0", "18.0")
+
+        with mock.patch.object(util.misc, "_SOURCE_VERSION", "16.0"), mock.patch.object(
+            util.misc, "_TARGET_VERSION", "saas~18.4"
+        ):
+            # `("17.0", "18.0")` is truthy at the first step landing in range, here series 17.0.
+            with mock.patch.object(util.misc.release, "serie", "17.0"):  # "serie" is an old typo  # noqa: TYPOS
+                fired = [bool(make()) for _ in range(3)]
+                self.assertEqual(fired, [True, False, False], "fresh instances at one call-site fire once")
+
+            # The call-site key includes the running series, so a *different* step is independent:
+            # a fresh instance evaluated at series 18.0 is gated only by its own (falsy here) check.
+            with mock.patch.object(util.misc.release, "serie", "18.0"):  # "serie" is an old typo  # noqa: TYPOS
+                self.assertFalse(bool(make()), "out-of-step instance does not fire")
+
+    def test_once_handles_caller_without_real_file(self):
+        # `once` may be built from code with no real file on disk (e.g. an exec'd snippet, as done
+        # by `util.import_script`). Resolving the call-site must not crash and behaviour is unchanged.
+        code = compile("o = util.once('17.0', '18.0'); res = [bool(o), bool(o)]", "<string>", "exec")
+        with mock.patch.object(util.misc, "_SOURCE_VERSION", "16.0"), mock.patch.object(
+            util.misc, "_TARGET_VERSION", "18.0"
+        ), mock.patch.object(util.misc.release, "serie", "17.0"):  # "serie" is an old typo  # noqa: TYPOS
+            ns = {"util": util}
+            exec(code, ns)
+            self.assertEqual(ns["res"], [True, False], "per-instance consumption still holds")
 
 
 @unittest.skipUnless(util.version_gte("15.0"), "Only works on Odoo >= 15 (python >= 3.7)")
@@ -2593,6 +3460,163 @@ class TestRemoveView(UnitTestCase):
         self.assertFalse(test_view_2.exists())
         self.assertNotIn('t-call="base.test_view_2"', test_view_3.arch_db)
 
+    def _create_view(self, name, arch, xml_id=True, inherit_id=None):
+        view = self.env["ir.ui.view"].create(
+            {
+                "name": name,
+                "type": "qweb",
+                "key": "base.{}".format(name),
+                "inherit_id": inherit_id,
+                "mode": "extension" if inherit_id else "primary",
+                "arch": arch,
+            }
+        )
+        if xml_id:
+            self.env["ir.model.data"].create({"name": name, "module": "base", "model": "ir.ui.view", "res_id": view.id})
+        return view
+
+    def test_remove_views(self):
+        # two independent hierarchies, each with a module child and a custom child, plus a
+        # caller view holding t-calls to every removed view
+        parent_1 = self._create_view("test_views_p1", '<t t-name="base.test_views_p1"><div>P1</div></t>')
+        child_1 = self._create_view(
+            "test_views_c1", '<div position="inside"><span>C1</span></div>', inherit_id=parent_1.id
+        )
+        custom_1 = self._create_view(
+            "test_views_x1", '<div position="inside"><span>X1</span></div>', xml_id=False, inherit_id=parent_1.id
+        )
+        parent_2 = self._create_view("test_views_p2", '<t t-name="base.test_views_p2"><div>P2</div></t>')
+        # grand-child, to check the recursion still walks the whole hierarchy
+        child_2 = self._create_view(
+            "test_views_c2", '<div position="inside"><span>C2</span></div>', inherit_id=parent_2.id
+        )
+        grand_child_2 = self._create_view("test_views_g2", '<span position="inside">G2</span>', inherit_id=child_2.id)
+
+        caller = self._create_view(
+            "test_views_caller",
+            """
+            <t t-name="base.test_views_caller">
+                <t t-call="base.test_views_p1"/>
+                <t t-call="base.test_views_c1"/>
+                <t t-call="base.test_views_p2"/>
+                <t t-call="base.test_views_g2"/>
+                <t t-call="base.test_views_keep"/>
+            </t>
+            """,
+        )
+
+        removed = parent_1 + child_1 + parent_2 + child_2 + grand_child_2
+        util.remove_views(self.env.cr, "base.test_views_p1", view_ids=[parent_2.id])
+
+        util.invalidate(removed + custom_1 + caller)
+        self.assertFalse(removed.exists())
+
+        # the custom view is kept, disabled and detached from its removed parent
+        self.assertTrue(custom_1.exists())
+        self.assertFalse(custom_1.active)
+        self.assertFalse(custom_1.inherit_id)
+        self.assertEqual(custom_1.mode, "primary")
+        self.assertIn("old view, inherited from base.test_views_p1", custom_1.name)
+
+        # every t-call to a removed view is gone, the other ones are untouched
+        for name in ["test_views_p1", "test_views_c1", "test_views_p2", "test_views_g2"]:
+            self.assertNotIn('t-call="base.{}"'.format(name), caller.arch_db)
+        self.assertIn('t-call="base.test_views_keep"', caller.arch_db)
+
+    def test_remove_views_shared_child(self):
+        # a view inheriting from a view that is removed in the same batch as its own parent
+        # must be removed once, without tripping on the `inherit_id` FK
+        parent = self._create_view("test_shared_p", '<t t-name="base.test_shared_p"><div>P</div></t>')
+        child = self._create_view("test_shared_c", '<div position="inside"><span>C</span></div>', inherit_id=parent.id)
+
+        util.remove_views(self.env.cr, "base.test_shared_p", "base.test_shared_c")
+        util.invalidate(parent + child)
+        self.assertFalse((parent + child).exists())
+
+    def test_remove_views_missing_xmlid(self):
+        # an unknown xml_id is ignored, as in `remove_view`
+        view = self._create_view("test_missing_p", '<t t-name="base.test_missing_p"><div>P</div></t>')
+        util.remove_views(self.env.cr, "base.test_does_not_exist", "base.test_missing_p")
+        util.invalidate(view)
+        self.assertFalse(view.exists())
+
+    def test_remove_views_wrong_model(self):
+        with self.assertRaises(ValueError):
+            util.remove_views(self.env.cr, "base.model_res_partner")
+
+    def test_remove_views_cowed(self):
+        # a COWed view shares the key of the view it copies, but has no xml_id of its own;
+        # it must be removed along with its origin, in the same batch
+        origin = self._create_view("test_cow_p", '<t t-name="base.test_cow_p"><div>P</div></t>')
+        cowed = self._create_view("test_cow_p", '<t t-name="base.test_cow_p"><div>COW</div></t>', xml_id=False)
+        # the COWed view carries the key of the original, not its own name
+        cowed.key = "base.test_cow_p"
+        # a view inheriting from the COWed one must be removed too
+        cowed_child = self._create_view(
+            "test_cow_c", '<div position="inside"><span>C</span></div>', inherit_id=cowed.id
+        )
+        other = self._create_view("test_cow_o", '<t t-name="base.test_cow_o"><div>O</div></t>')
+
+        util.remove_views(self.env.cr, "base.test_cow_p")
+        util.invalidate(origin + cowed + cowed_child + other)
+        self.assertFalse((origin + cowed + cowed_child).exists())
+        self.assertTrue(other.exists())
+
+    def test_remove_views_tcall_tail_first_child(self):
+        # the text following a removed t-call is part of the rendered content; when the
+        # t-call is the first child it must be kept as the text of its parent
+        self._create_view("test_tail_fc_t", '<t t-name="base.test_tail_fc_t"><div>T</div></t>')
+        caller = self._create_view(
+            "test_tail_fc_c",
+            '<t t-name="base.test_tail_fc_c"><div><t t-call="base.test_tail_fc_t"/>KEPT</div></t>',
+        )
+
+        util.remove_views(self.env.cr, "base.test_tail_fc_t")
+        util.invalidate(caller)
+        self.assertNotIn("t-call", caller.arch_db)
+        self.assertIn("KEPT", caller.arch_db)
+
+    def test_remove_views_tcall_tail_not_first_child(self):
+        # when the removed t-call has a previous sibling the tail belongs to that sibling;
+        # attaching it to the parent instead would move the text ahead of the sibling
+        self._create_view("test_tail_nfc_t", '<t t-name="base.test_tail_nfc_t"><div>T</div></t>')
+        caller = self._create_view(
+            "test_tail_nfc_c",
+            """
+            <t t-name="base.test_tail_nfc_c">
+                <div><span>BEFORE</span><t t-call="base.test_tail_nfc_t"/>AFTER</div>
+            </t>
+            """,
+        )
+
+        util.remove_views(self.env.cr, "base.test_tail_nfc_t")
+        util.invalidate(caller)
+        self.assertNotIn("t-call", caller.arch_db)
+        # the tail must stay after the sibling it followed, not jump to the front
+        self.assertIn("<span>BEFORE</span>AFTER", caller.arch_db.replace("\n", ""))
+
+    def test_remove_views_tcall_tail_in_t_else(self):
+        # a t-call whose tail holds the whole body of a `t-else`; dropping the tail leaves
+        # the branch empty and the view fails to render with an `IndentationError`
+        self._create_view("test_tail_else_t", '<t t-name="base.test_tail_else_t"><div>T</div></t>')
+        caller = self._create_view(
+            "test_tail_else_c",
+            """
+            <t t-name="base.test_tail_else_c">
+                <t t-if="False"><span>IF</span></t>
+                <t t-else=""><t t-call="base.test_tail_else_t"/>ELSE</t>
+            </t>
+            """,
+        )
+
+        util.remove_views(self.env.cr, "base.test_tail_else_t")
+        util.invalidate(caller)
+        expected = "ELSE" if util.version_gte("15.0") else b"ELSE"
+        QWeb = self.env["ir.qweb"]
+        render = QWeb._render if hasattr(QWeb, "_render") else QWeb.render
+        # rendering must not fail after removing the t-call
+        self.assertEqual(render(caller.id).strip(), expected)
+
 
 class TestRenameXMLID(UnitTestCase):
     def test_rename_xmlid(self):
@@ -2651,6 +3675,27 @@ class TestRefs(UnitTestCase):
     def test_refs_empty(self):
         result = util.refs(self.env.cr, [])
         self.assertEqual(result, {})
+
+
+Point = namedtuple("Point", "x y")
+
+
+class TestJson(UnitTestCase):
+    @parametrize(
+        [
+            (Point(1, 2), [1, 2]),
+            ([Point(1, 2), Point(3, 4)], [[1, 2], [3, 4]]),
+            ([[Point(1, 2)], 5], [[[1, 2]], 5]),
+            ({"a": Point(1, 2)}, {"a": [1, 2]}),
+            (Point(Point(1, 2), (3, 4)), [[1, 2], [3, 4]]),
+        ]
+    )
+    def test_dumps_namedtuple(self, value, expected):
+        for sort_keys in (False, True):
+            dumped = util_json.dumps(value, sort_keys=sort_keys)
+            self.assertEqual(util_json.loads(dumped), expected)
+            # same result as the stdlib fallback
+            self.assertEqual(util_json.loads(dumped), json.loads(json.dumps(value, sort_keys=sort_keys)))
 
 
 class TestAssertUpdated(UnitTestCase):
@@ -2742,3 +3787,240 @@ class TestAssertUpdated(UnitTestCase):
         ):
             p2.city = "Niflheim"
             util.flush(p2)
+
+
+class TestReportUtils(UnitTestCase):
+    def test_report_links(self):
+        self.assertFalse(
+            util.report_with_list(
+                summary="Testing links.",
+                data=[],
+                columns=("id", "name"),
+                row_format="Partner {partner_link}.",
+                links={"partner_link": ("res.partner", "id", "name")},
+            ),
+        )
+
+    def test_report_data_minimal(self):
+        href = (
+            "/odoo/res.partner/1?debug=1"
+            if util.version_gte("18.0")
+            else "/web?debug=1#view_type=form&amp;model=res.partner&amp;action=&amp;id=1"
+        )
+        expected = (
+            "<details><summary>Test with minimal data.</summary><ul>\n"
+            '<li>Partner <a target="_blank" href="{}">Partner One</a>.</li>\n'
+            "</ul></details>"
+        ).format(href)
+        self.assertEqual(
+            util.report_with_list(
+                summary="Test with minimal data.",
+                data=[(1, "Partner One")],
+                columns=("id", "name"),
+                row_format="Partner {partner_link}.",
+                links={"partner_link": ("res.partner", "id", "name")},
+            ),
+            expected,
+        )
+
+    def test_report_data_limited(self):
+        if util.version_gte("18.0"):
+            href1 = "/odoo/res.partner/1?debug=1"
+            href2 = "/odoo/res.partner/2?debug=1"
+        else:
+            href1 = "/web?debug=1#view_type=form&amp;model=res.partner&amp;action=&amp;id=1"
+            href2 = "/web?debug=1#view_type=form&amp;model=res.partner&amp;action=&amp;id=2"
+        expected = (
+            "<details><summary>Test with limited data.</summary>"
+            "<i>The total number of affected records is 3. This list is showing the first 2 records.</i><ul>\n"
+            '<li>Partner <a target="_blank" href="{}">Partner One</a>.</li>\n'
+            '<li>Partner <a target="_blank" href="{}">Partner Two</a>.</li>\n'
+            "</ul></details>"
+        ).format(href1, href2)
+        self.assertEqual(
+            util.report_with_list(
+                summary="Test with limited data.",
+                data=[(1, "Partner One"), (2, "Partner Two"), (3, "Partner Three")],
+                columns=("id", "name"),
+                row_format="Partner {partner_link}.",
+                links={"partner_link": ("res.partner", "id", "name")},
+                total=3,
+                limit=2,
+            ),
+            expected,
+        )
+
+    def test_report_data_limitless(self):
+        if util.version_gte("18.0"):
+            href1 = "/odoo/res.partner/1?debug=1"
+            href2 = "/odoo/res.partner/2?debug=1"
+            href3 = "/odoo/res.partner/3?debug=1"
+        else:
+            href1 = "/web?debug=1#view_type=form&amp;model=res.partner&amp;action=&amp;id=1"
+            href2 = "/web?debug=1#view_type=form&amp;model=res.partner&amp;action=&amp;id=2"
+            href3 = "/web?debug=1#view_type=form&amp;model=res.partner&amp;action=&amp;id=3"
+        expected = (
+            "<details><summary>Test with limitless data.</summary><ul>\n"
+            '<li>Partner <a target="_blank" href="{}">Partner One</a>.</li>\n'
+            '<li>Partner <a target="_blank" href="{}">Partner Two</a>.</li>\n'
+            '<li>Partner <a target="_blank" href="{}">Partner Three</a>.</li>\n'
+            "</ul></details>"
+        ).format(href1, href2, href3)
+        self.assertEqual(
+            util.report_with_list(
+                summary="Test with limitless data.",
+                data=[(1, "Partner One"), (2, "Partner Two"), (3, "Partner Three")],
+                columns=("id", "name"),
+                row_format="Partner {partner_link}.",
+                links={"partner_link": ("res.partner", "id", "name")},
+                limit=None,
+            ),
+            expected,
+        )
+
+
+class TestDumpFieldToChatter(UnitTestCase):
+    def setUp(self):
+        super().setUp()
+        cr = self.env.cr
+        self.has_mail = util.table_exists(cr, "mail_message")
+        # dummy columns on res_partner; rolled back with the test transaction
+        util.create_column(cr, "res_partner", "_test_dump_src", "varchar")
+        util.create_column(cr, "res_partner", "_test_dump_txt", "text")
+        util.create_column(cr, "res_partner", "_test_dump_json", "jsonb")
+
+    def _set(self, partner, **cols):
+        cr = self.env.cr
+        for col, value in cols.items():
+            db_value = json.dumps(value) if isinstance(value, dict) else value
+            cr.execute("UPDATE res_partner SET {} = %s WHERE id = %s".format(col), [db_value, partner.id])
+
+    def _get(self, partner, col):
+        cr = self.env.cr
+        cr.execute("SELECT {} FROM res_partner WHERE id = %s".format(col), [partner.id])
+        return cr.fetchone()[0]
+
+    def _last_message(self, partner):
+        # the dump always posts last (INSERT ... NOW(), ordered by id), so the most recent
+        # message is the one dump_field_to_chatter wrote -- if it wrote anything.
+        cr = self.env.cr
+        cr.execute(
+            "SELECT body FROM mail_message WHERE model = 'res.partner' AND res_id = %s ORDER BY id DESC LIMIT 1",
+            [partner.id],
+        )
+        row = cr.fetchone()
+        return row[0] if row else None
+
+    # -- plain dump: chatter message when mail is installed, else fallback column ------
+
+    def test_plain(self):
+        p = self.env["res.partner"].create({"name": "Eren"})
+        self._set(p, _test_dump_src="SRC", _test_dump_txt="pre")
+        util.dump_field_to_chatter(
+            self.env.cr,
+            "res.partner",
+            "_test_dump_src",
+            label="Old",
+            fallback_column="_test_dump_txt",
+            where="{{0}}.id = {}".format(p.id),
+        )
+        if self.has_mail:
+            self.assertEqual(self._last_message(p), "Old: SRC")
+            self.assertEqual(self._get(p, "_test_dump_txt"), "pre", "fallback column untouched when mail exists")
+        else:
+            self.assertEqual(self._get(p, "_test_dump_txt"), "pre<br/><br/>Old: SRC")
+
+    def test_res_id_related_record(self):
+        parent = self.env["res.partner"].create({"name": "Parent"})
+        child = self.env["res.partner"].create({"name": "Child", "parent_id": parent.id})
+        self._set(child, _test_dump_src="CHILD-X")
+        self._set(parent, _test_dump_txt="P-PRE")
+        util.dump_field_to_chatter(
+            self.env.cr,
+            "res.partner",
+            "_test_dump_src",
+            res_id="parent_id",
+            label="From",
+            fallback_column="_test_dump_txt",
+            where="{{0}}.id = {}".format(child.id),
+        )
+        if self.has_mail:
+            # the dump posts on the parent (last message); nothing of ours lands on the child
+            self.assertEqual(self._last_message(parent), "From: CHILD-X")
+            self.assertNotEqual(self._last_message(child), "From: CHILD-X", "nothing posted on the source record")
+        else:
+            self.assertEqual(self._get(parent, "_test_dump_txt"), "P-PRE<br/><br/>From: CHILD-X")
+            self.assertIsNone(self._get(child, "_test_dump_txt"), "source record untouched")
+
+    # -- fallback-only behaviour (skipped when mail is installed) ----------------------
+
+    def test_fallback_jsonb(self):
+        if self.has_mail:
+            self.skipTest("fallback path requires mail to be absent")
+        p = self.env["res.partner"].create({"name": "Armin"})
+        self._set(p, _test_dump_src="SRC", _test_dump_json={"en_US": "pre"})
+        util.dump_field_to_chatter(
+            self.env.cr,
+            "res.partner",
+            "_test_dump_src",
+            label="Old",
+            fallback_column="_test_dump_json",
+            where="{{0}}.id = {}".format(p.id),
+        )
+        self.assertEqual(self._get(p, "_test_dump_json"), {"en_US": "pre<br/><br/>Old: SRC"})
+
+    def test_fallback_no_html_escape(self):
+        if self.has_mail:
+            self.skipTest("fallback path requires mail to be absent")
+        p = self.env["res.partner"].create({"name": "Jean"})
+        self._set(p, _test_dump_src="a<b>", _test_dump_txt=None)
+        util.dump_field_to_chatter(
+            self.env.cr,
+            "res.partner",
+            "_test_dump_src",
+            fallback_column="_test_dump_txt",
+            html_escape=False,
+            where="{{0}}.id = {}".format(p.id),
+        )
+        # raw value, no pre-existing content
+        self.assertEqual(self._get(p, "_test_dump_txt"), "a<b>")
+
+    def test_fallback_multi(self):
+        if self.has_mail:
+            self.skipTest("fallback path requires mail to be absent")
+        parent = self.env["res.partner"].create({"name": "Parent"})
+        c1 = self.env["res.partner"].create({"name": "C1", "parent_id": parent.id})
+        c2 = self.env["res.partner"].create({"name": "C2", "parent_id": parent.id})
+        self._set(c1, _test_dump_src="REF-C1")
+        self._set(c2, _test_dump_src="REF-C2")
+        self._set(parent, _test_dump_txt="P-PRE")
+        # bucket_size=1 to ensure children get into different buckets
+        real_explode = util.pg.explode_execute
+
+        def one_per_bucket(cr, query, table, **kw):
+            return real_explode(cr, query, table, bucket_size=1, **kw)
+
+        with mock.patch.object(util.fields, "explode_execute", one_per_bucket):
+            util.dump_field_to_chatter(
+                self.env.cr,
+                "res.partner",
+                "_test_dump_src",
+                res_id="parent_id",
+                label="From",
+                fallback_column="_test_dump_txt",
+                where="{{0}}.id IN ({}, {})".format(c1.id, c2.id),
+            )
+        # both children kept (ordered by id), parent's existing value preserved
+        self.assertEqual(self._get(parent, "_test_dump_txt"), "P-PRE<br/><br/>From: REF-C1<br/><br/>From: REF-C2")
+
+    def test_fallback_missing_column_raises(self):
+        p = self.env["res.partner"].create({"name": "Sasha"})
+        self._set(p, _test_dump_src="SRC")
+        with self.assertRaises(util.UpgradeError):
+            util.dump_field_to_chatter(
+                self.env.cr,
+                "res.partner",
+                "_test_dump_src",
+                fallback_column="_nope",
+                where="{{0}}.id = {}".format(p.id),
+            )

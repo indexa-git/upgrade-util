@@ -19,11 +19,6 @@ from psycopg2 import sql
 from psycopg2.extras import Json
 
 try:
-    from odoo import modules
-except ImportError:
-    from openerp import modules
-
-try:
     from odoo import release
 except ImportError:
     from openerp import release
@@ -48,9 +43,9 @@ from . import json
 from .const import ENVIRON
 from .domains import _adapt_one_domain, _replace_path, _valid_path_to, adapt_domains
 from .exceptions import SleepyDeveloperError, UpgradeError
-from .helpers import _dashboard_actions, _validate_model, resolve_model_fields_path, table_of_model
+from .helpers import _dashboard_actions, _validate_model, model_of_table, resolve_model_fields_path, table_of_model
 from .inherit import for_each_inherit
-from .misc import AUTO, log_progress, safe_eval, version_gte
+from .misc import AUTO, get_modules, log_progress, safe_eval, version_gte
 from .orm import env, invalidate
 from .pg import (
     PGRegexp,
@@ -65,14 +60,15 @@ from .pg import (
     get_columns,
     get_value_or_en_translation,
     parallel_execute,
+    pg_html_escape,
     pg_replace,
     pg_text2html,
     remove_column,
     table_exists,
     target_of,
 )
-from .records import _remove_import_export_paths
-from .report import add_to_migration_reports, get_anchor_link_to_record
+from .records import _remove_import_export_paths, ref
+from .report import add_to_migration_reports, report_with_list
 
 # python3 shims
 try:
@@ -80,6 +76,32 @@ try:
 except NameError:
     basestring = unicode = str
 
+__all__ = [
+    "adapt_depends",
+    "adapt_related",
+    "change_field_selection_values",
+    "convert_binary_field_to_attachment",
+    "convert_field_to_html",
+    "convert_field_to_property",
+    "convert_field_to_translatable",
+    "convert_field_to_untranslatable",
+    "convert_m2o_field_to_m2m",
+    "dump_field_to_chatter",
+    "ensure_m2o_func_field_data",
+    "invert_boolean_field",
+    "is_field_anonymized",
+    "m2o2m2m",
+    "make_field_company_dependent",
+    "make_field_non_stored",
+    "move_field_to_module",
+    "register_unanonymization_query",
+    "remove_field",
+    "remove_field_metadata",
+    "rename_field",
+    "update_field_references",
+    "update_field_usage",
+    "update_server_actions_fields",
+]
 
 _logger = logging.getLogger(__name__)
 IMD_FIELD_PATTERN = "field_%s__%s" if version_gte("saas~11.2") else "field_%s_%s"
@@ -250,13 +272,17 @@ def remove_field(
             cr.execute("SELECT related FROM ir_model_fields WHERE model=%s AND name=%s", [model, fieldname])
             if cr.rowcount:
                 related = cr.fetchone()[0]
+            if related:  # `related` could be using stale references to removed/invalid fields
+                path = related.split(".")
+                if len(resolve_model_fields_path(cr, model, path)) != len(path):
+                    related = None
 
         if related:
-            update_field_usage(cr, model, fieldname, related, skip_inherit=skip_inherit)
+            update_field_usage(cr, model, fieldname, related, skip_inherit="*")
         else:
             # clean domains
             adapt_domains(
-                cr, model, fieldname, "ignored", adapter=_rm_field_adapter, skip_inherit=skip_inherit, force_adapt=True
+                cr, model, fieldname, "ignored", adapter=_rm_field_adapter, skip_inherit="*", force_adapt=True
             )
 
     if table_exists(cr, "ir_server_object_lines"):
@@ -310,7 +336,7 @@ def remove_field(
             for part in deps.split(","):
                 path = part.strip().split(".")
                 if not any(
-                    path[i] == fieldname and _valid_path_to(cr, path[:i], from_model, model) for i in range(len(path))
+                    path[i] == fieldname and _valid_path_to(cr, path[:i], from_model, [model]) for i in range(len(path))
                 ):
                     parts.append(part)
                 elif fieldname in compute_code:
@@ -388,16 +414,24 @@ def remove_field(
     # NOTE table_exists is needed to avoid altering views
     stored = table_exists(cr, table) and column_exists(cr, table, fieldname)
 
+    has_attachments = False
+    if column_exists(cr, "ir_attachment", "res_field"):
+        cr.execute(
+            "SELECT FROM ir_attachment WHERE res_model = %s AND res_field = %s FETCH FIRST ROW ONLY",
+            [model, fieldname],
+        )
+        has_attachments = bool(cr.rowcount)
+
     if keep_as_attachments:
         if stored and column_type(cr, table, fieldname) == "bytea":
             _extract_data_as_attachment(cr, model, fieldname, set_res_field=False)
-        if column_exists(cr, "ir_attachment", "res_field"):
+        if has_attachments:
             query = cr.mogrify(
                 "UPDATE ir_attachment SET res_field = NULL WHERE res_model = %s AND res_field = %s", [model, fieldname]
             ).decode()
             explode_execute(cr, query, table="ir_attachment")
 
-    elif column_exists(cr, "ir_attachment", "res_field"):
+    elif has_attachments:
         parallel_execute(
             cr,
             explode_query_range(
@@ -1565,10 +1599,9 @@ def _update_field_usage_multi(cr, models, old, new, domain_adapter=None, skip_in
 
             to_update = {}
             for rec_id, field_path, src_model in cr.fetchall():
-                for dst_model in only_models:
-                    new_path = _replace_path(cr, old, new, src_model, dst_model, field_path)
-                    if new_path != field_path:
-                        to_update[rec_id] = new_path
+                new_path = _replace_path(cr, old, new, src_model, only_models, field_path)
+                if new_path != field_path:
+                    to_update[rec_id] = new_path
             if to_update:
                 upd_query = format_query(cr, "UPDATE {} SET {} = %s::jsonb->>id::text WHERE id IN %s", table, column)
                 cr.execute(upd_query, [Json(to_update), tuple(to_update)])
@@ -1580,7 +1613,7 @@ def _update_field_usage_multi(cr, models, old, new, domain_adapter=None, skip_in
     col_prefix = ""
     if not column_exists(cr, "ir_act_server", "condition"):
         col_prefix = "--"  # sql comment the line
-    standard_modules = set(modules.get_modules()) | {"__upgrade__"}
+    standard_modules = set(get_modules()) | {"__upgrade__"}
     q = """
         SELECT a.id, a.{name}
           FROM ir_act_server a
@@ -1597,11 +1630,26 @@ def _update_field_usage_multi(cr, models, old, new, domain_adapter=None, skip_in
                )
     """.format(col_prefix=col_prefix, name=get_value_or_en_translation(cr, "ir_act_server", "name"))
     cr.execute(q, {"old_pattern": p["old_pattern"], "old": p["old"], "standard_modules": tuple(standard_modules)})
-    li = ""
-    if cr.rowcount:
-        li = "".join(
-            "<li>{}</li>".format(get_anchor_link_to_record("ir.actions.server", aid, aname))
-            for aid, aname in cr.fetchall()
+
+    model_text = "All models"
+    if only_models:
+        model_text = "Models " + ", ".join("<kbd>{}</kbd>".format(m) for m in only_models)
+    total = cr.rowcount
+    if total:
+        summary = """
+            {model_text}: the field <kbd>{old}</kbd> has been renamed to <kbd>{new}</kbd>.
+            The following server actions may need an update.
+            If a server action is a standard one and you haven't made any modifications, you may ignore it.
+        """.format(model_text=model_text, old=old, new=new)
+        report_with_list(
+            summary=summary,
+            data=cr.fetchall(),
+            columns=("id", "name"),
+            row_format="{action_link}",
+            links={"action_link": ("ir.actions.server", "id", "name")},
+            total=total,
+            limit=20,
+            category="Fields renamed",
         )
 
     if column_exists(cr, "ir_model_fields", "compute"):
@@ -1620,28 +1668,24 @@ def _update_field_usage_multi(cr, models, old, new, domain_adapter=None, skip_in
                    )
             """
         cr.execute(q, {"old_pattern": p["old_pattern"], "standard_modules": tuple(standard_modules)})
-        if cr.rowcount:
-            li += "".join(
-                "<li>{}</li>".format(get_anchor_link_to_record("ir.model.fields", fid, fname))
-                for fid, fname in cr.fetchall()
+
+        total = cr.rowcount
+        if total:
+            summary = """
+                {model_text}: the field <kbd>{old}</kbd> has been renamed to <kbd>{new}</kbd>.
+                The following compute methods of other fields may need an update.
+                If a field is a standard one and you haven't made any modifications, you may ignore it.
+            """.format(model_text=model_text, old=old, new=new)
+            report_with_list(
+                summary=summary,
+                data=cr.fetchall(),
+                columns=("id", "name"),
+                row_format="{field_link}",
+                links={"field_link": ("ir.model.fields", "id", "name")},
+                total=total,
+                limit=20,
+                category="Fields renamed",
             )
-    if li:
-        model_text = "All models"
-        if only_models:
-            model_text = "Models " + ", ".join("<kbd>{}</kbd>".format(m) for m in only_models)
-        add_to_migration_reports(
-            """
-<details>
-  <summary>
-    {model_text}: the field <kbd>{old}</kbd> has been renamed to <kbd>{new}</kbd>. The following server actions and compute methods of other fields may need an update.
-    If a server action or a field is a standard one and you haven't made any modifications, you may ignore them.
-  </summary>
-  <ul>{li}</ul>
-</details>
-            """.format(**locals()),
-            category="Fields renamed",
-            format="html",
-        )
 
     # if we stay on the same model. (no usage of dotted-path) (only works for domains and related)
     if "." not in old and "." not in new:
@@ -1781,7 +1825,7 @@ def adapt_depends(cr, model, old, new, skip_inherit=()):
         temp_depends = depends.split(",")
         for i in range(len(temp_depends)):
             domain = _adapt_one_domain(
-                cr, target_model, old, new, field_model, [(temp_depends[i], "=", "depends")], force_adapt=True
+                cr, [target_model], old, new, field_model, [(temp_depends[i], "=", "depends")], force_adapt=True
             )
             if domain:
                 temp_depends[i] = domain[0][0]
@@ -1814,7 +1858,7 @@ def adapt_related(cr, model, old, new, skip_inherit=()):
     )
     for id_, field_model, related in cr.fetchall():
         domain = _adapt_one_domain(
-            cr, target_model, old, new, field_model, [(related, "=", "related")], force_adapt=True
+            cr, [target_model], old, new, field_model, [(related, "=", "related")], force_adapt=True
         )
         if domain:
             cr.execute("UPDATE ir_model_fields SET related = %s WHERE id = %s", [domain[0][0], id_])
@@ -1913,3 +1957,253 @@ def update_server_actions_fields(cr, src_model, dst_model=None, fields_mapping=N
         ) % {"src_model": src_model, "dst_model": dst_model, "actions": ", ".join(action_names)}
 
         add_to_migration_reports(message=msg, category="Server Actions")
+
+
+def dump_field_to_chatter(
+    cr,
+    model,
+    field,
+    res_id="id",
+    res_model=None,
+    label="%s",
+    fk_display=None,
+    fallback_column=None,
+    where=None,
+    html_escape=True,
+    message_type="notification",
+    subtype_xmlid=None,
+):
+    """
+    Post a chatter message on each record to preserve a column value before it is dropped.
+
+    This is useful when a field is being removed during a migration but clients may need to
+    recover its values. The value is posted as a ``mail_message`` on the record's chatter.
+
+    If the ``mail`` module is not installed (no ``mail_message`` table), the value is dumped
+    into ``fallback_column`` when one is provided, otherwise the function silently does nothing.
+
+    .. example::
+       .. code-block:: python
+
+          # Simple varchar column
+          util.dump_field_to_chatter(
+              cr, "crm_lead", "mobile", label="Previous Mobile", where="{0}.phone != {0}.mobile"
+          )
+
+          # Drop team_id, save the team name
+          util.dump_field_to_chatter(
+              cr, "res_partner", "team_id", label="Former Sales Team", fk_display="name"
+          )
+
+          # Dump from hr_version onto hr_employee's chatter
+          util.dump_field_to_chatter(
+              cr, "hr_employee", "current_version_id", label="SSN", fk_display="ssnid"
+          )
+
+          # Raw HTML body (no label prefix)
+          util.dump_field_to_chatter(
+              cr, "hr_employee", "notes", html_escape=False,
+              message_type="comment", subtype_xmlid="mail.mt_note"
+          )
+
+    :param str model: model of the field to dump
+    :param str field: field whose value to preserve
+    :param str label: message format. Any valid PG ``format`` string with a single ``%s``
+                      is allowed. If ``%s`` is missing, ``: %s`` is appended automatically.
+                      Default ``"%s"`` produces the raw value with no prefix.
+    :param str res_id: column that identifies the id of the record to put in the chatter.
+    :param str or None res_model: model of the record to post in the chatter, by default
+                                  it is inferred from ``res_id`` target.
+    :param str or None fk_display: when ``column`` is a foreign key, the column from the
+                                   FK target table to use as display value (e.g.
+                                   ``"name"``). The FK target table is auto-detected. When
+                                   omitted, only the id is shown. The id is always
+                                   appended in parentheses.
+    :param str or None fallback_column: column on the same table to dump the value into when
+                                        the ``mail`` module is not installed (no
+                                        ``mail_message`` table). The column must exist (e.g.
+                                        ``res_partner.comment``), raises otherwise. Translated
+                                        (``jsonb``) columns are written through their ``en_US``
+                                        key.
+    :param str where: extra SQL ``WHERE`` condition on the source records. It is a
+                      ``str.format`` template whose ``{0}`` is the source table alias; use it
+                      to qualify every column reference, e.g.
+                      ``where="{0}.phone != {0}.mobile"``. By default, only rows where the
+                      dumped column is not ``NULL`` (and not empty for text types) are included.
+    :param bool html_escape: whether to HTML-escape the value (default ``True``).
+    :param str message_type: ``mail_message.message_type`` (default ``"notification"``).
+    :param str subtype_xmlid: optional XML ID for the message subtype (e.g.
+                              ``"mail.mt_note"``).
+    """
+    table = table_of_model(cr, model)
+    column = field
+    has_mail = table_exists(cr, "mail_message")
+    if not has_mail:
+        if fallback_column:
+            _logger.info(
+                "mail_message doesn't exist, dump column %s.%s to fallback column %s",
+                table,
+                column,
+                fallback_column,
+            )
+        else:
+            _logger.warning(
+                "mail_message doesn't exist, cannot dump column %s.%s to chatter",
+                table,
+                column,
+            )
+            return
+
+    fk_join = SQLStr("")
+    if res_id != "id":
+        fk_target = target_of(cr, table, res_id)
+        if not fk_target:
+            raise UpgradeError("Column {}.{} is not a Foreign Key".format(table, res_id))
+        fk_table = fk_target[0]
+        if res_model is None:
+            res_model = model_of_table(cr, fk_table)
+        fk_join = format_query(
+            cr,
+            "JOIN {fk_table} fk_t ON t.{res_id} = fk_t.{fk_col}",
+            fk_table=fk_table,
+            res_id=res_id,
+            fk_col=fk_target[1],
+        )
+
+    upd_table = fk_table if fk_join else table
+    if fallback_column and not column_exists(cr, upd_table, fallback_column):
+        raise UpgradeError("Fallback column {}.{} does not exist".format(upd_table, fallback_column))
+
+    if res_model is None:
+        res_model = model_of_table(cr, table)
+
+    value_join = SQLStr("")
+    fk_value = target_of(cr, table, column)
+    if not fk_value and fk_display:
+        raise UpgradeError(
+            "Column {}.{} is not a Foreign Key and fk_display={!r} is set".format(table, column, fk_display)
+        )
+    if fk_value:
+        col_expr = SQLStr("'(id=' || vt.id::text || ')'")
+        if fk_display:
+            if column_type(cr, fk_value[0], fk_display) == "jsonb":
+                fk_display = format_query(cr, "vt.{}->>'en_US'", fk_display)
+            else:
+                fk_display = format_query(cr, "vt.{}", fk_display)
+            if html_escape:
+                fk_display = pg_html_escape(fk_display)
+            col_expr = format_query(cr, "CONCAT_WS(' ', {}, {})", fk_display, col_expr)
+        value_join = format_query(
+            cr,
+            "JOIN {value_table} vt ON t.{column} = vt.{fk_col}",
+            value_table=fk_value[0],
+            column=column,
+            fk_col=fk_value[1],
+        )
+    else:
+        col_expr = format_query(cr, "t.{}->>'en_US'" if column_type(cr, table, column) == "jsonb" else "t.{}", column)
+        if html_escape:
+            col_expr = pg_html_escape(col_expr)
+
+    where = format_query(cr, where or "NULLIF({0}.{col}::text, '') IS NOT NULL", "t", col=column)
+    root_id = ref(cr, "base.partner_root")
+    subtype_id = ref(cr, subtype_xmlid) if subtype_xmlid else None
+
+    if label and "%s" not in label:
+        label += ": %s"
+
+    if has_mail:
+        explode_table, explode_alias = table, "t"
+        query = format_query(
+            cr,
+            """
+            WITH batch AS (
+                SELECT t.id AS id
+                  FROM {table} t
+                 WHERE ({where})
+                   AND t.{res_id} IS NOT NULL
+                   AND {{parallel_filter}}
+            )
+            INSERT INTO mail_message (
+                            model, author_id, message_type, subtype_id,
+                            date, create_date,
+                            res_id, body
+                        )
+                 SELECT %(res_model)s, %(root_id)s, %(message_type)s, %(subtype_id)s,
+                        NOW() AT TIME ZONE 'UTC', NOW() AT TIME ZONE 'UTC',
+                        t.{res_id}, format(%(label)s, {esc_column})
+                   FROM batch
+                   JOIN {table} t
+                     ON batch.id = t.id
+                   {fk_join}
+                   {value_join}
+            """,
+            res_id=res_id,
+            esc_column=col_expr,
+            table=table,
+            fk_join=fk_join,
+            value_join=value_join,
+            where=where,
+        )
+    else:
+        # _upd folds all source values targeting the same record into one string (per target id);
+        # the existing target value is combined once, in the UPDATE's SET clause below.
+        if column_type(cr, upd_table, fallback_column) == "jsonb":
+            set_tmpl = """
+                COALESCE(tgt.{col}, '{{}}'::jsonb)
+            ||  jsonb_build_object(
+                    'en_US',
+                    CONCAT_WS(%(filler)s, tgt.{col}->>'en_US', _upd.value)
+                )
+            """
+        else:
+            set_tmpl = "CONCAT_WS(%(filler)s, tgt.{col}, _upd.value)"
+        set_expr = format_query(cr, set_tmpl, col=fallback_column)
+        explode_table, explode_alias = upd_table, "tgt"
+        query = format_query(
+            cr,
+            """
+            WITH batch AS (
+                SELECT t.id AS id,
+                       tgt.id AS tgt_id
+                  FROM {table} t
+                  JOIN {upd_table} tgt
+                    ON t.{res_id} = tgt.id
+                 WHERE ({where})
+                   AND {{parallel_filter}}
+            ), _upd AS (
+                SELECT batch.tgt_id AS id,
+                       STRING_AGG(format(%(label)s, {col_expr}), %(filler)s ORDER BY t.id) AS value
+                  FROM batch
+                  JOIN {table} t
+                    ON batch.id = t.id
+                  {value_join}
+              GROUP BY batch.tgt_id
+            )
+            UPDATE {upd_table} tgt
+               SET {col} = {set_expr}
+              FROM _upd
+             WHERE _upd.id = tgt.id
+            """,
+            table=table,
+            upd_table=upd_table,
+            res_id=res_id,
+            where=where,
+            col_expr=col_expr,
+            set_expr=set_expr,
+            value_join=value_join,
+            col=fallback_column,
+        )
+    query = cr.mogrify(
+        query,
+        {
+            "res_model": res_model,
+            "root_id": root_id,
+            "message_type": message_type,
+            "subtype_id": subtype_id,
+            "label": label,
+            "filler": "<br/><br/>" if html_escape else "\n\n",
+        },
+    ).decode()
+
+    explode_execute(cr, query, table=explode_table, alias=explode_alias)

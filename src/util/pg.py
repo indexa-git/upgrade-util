@@ -12,7 +12,6 @@ import uuid
 import warnings
 from contextlib import contextmanager
 from functools import partial, reduce
-from multiprocessing import cpu_count
 
 try:
     from concurrent.futures import ThreadPoolExecutor  # noqa: I001
@@ -45,7 +44,71 @@ except ImportError:
 
 from .exceptions import MigrationError, SleepyDeveloperError
 from .helpers import _validate_table, model_of_table
-from .misc import AUTO, Sentinel, log_progress, on_CI, version_gte
+from .misc import AUTO, Sentinel, get_max_workers, log_progress, on_CI, version_gte
+
+try:
+    from odoo.tools.sql import make_identifier
+except ImportError:
+    if version_gte("17.0"):
+        raise
+
+    def make_identifier(identifier):
+        return identifier
+
+
+__all__ = [
+    "ColumnList",
+    "IndexInfo",
+    "PGRegexp",
+    "SQLStr",
+    "alter_column_type",
+    "bulk_update_table",
+    "column_exists",
+    "column_nullable",
+    "column_type",
+    "column_updatable",
+    "copy_column",
+    "create_column",
+    "create_fk",
+    "create_id_sequence",
+    "create_index",
+    "create_m2m",
+    "drop_depending_views",
+    "explode_execute",
+    "explode_query",
+    "explode_query_range",
+    "find_new_table_column_name",
+    "fix_wrong_m2o",
+    "fixup_m2m",
+    "fixup_m2m_cleanup",
+    "fixup_m2m_indexes",
+    "format_query",
+    "get_columns",
+    "get_common_columns",
+    "get_depending_views",
+    "get_fk",
+    "get_index_on",
+    "get_m2m_on",
+    "get_m2m_tables",
+    "get_value_or_en_translation",
+    "named_cursor",
+    "parallel_execute",
+    "pg_array_uniq",
+    "pg_html_escape",
+    "pg_replace",
+    "pg_text2html",
+    "query_ids",
+    "remove_column",
+    "remove_constraint",
+    "rename_table",
+    "savepoint",
+    "sequence_exists",
+    "table_exists",
+    "target_of",
+    "temp_index",
+    "update_m2m_tables",
+    "view_exists",
+]
 
 _logger = logging.getLogger(__name__)
 
@@ -68,15 +131,6 @@ class SQLStr(str):
 
     See :func:`~odoo.upgrade.util.pg.format_query`
     """
-
-
-def get_max_workers():
-    force_max_worker = os.getenv("MAX_WORKER")
-    if force_max_worker:
-        if not force_max_worker.isdigit():
-            raise MigrationError("wrong parameter: MAX_WORKER should be an integer")
-        return int(force_max_worker)
-    return min(8, cpu_count())
 
 
 @contextmanager
@@ -219,7 +273,7 @@ def format_query(cr, query, *args, **kwargs):
 
     args = tuple(wrap(a) for a in args)
     kwargs = {k: wrap(v) for k, v in kwargs.items()}
-    return SQLStr(sql.SQL(query).format(*args, **kwargs).as_string(cr._cnx))
+    return SQLStr(sql.SQL(query).format(*args, **kwargs).as_string(cr._obj))
 
 
 class _ExplodeFormatter(string.Formatter):
@@ -299,7 +353,7 @@ def explode_query(cr, query, alias=None, num_buckets=8, prefix=None):
     return [cr.mogrify(query, [num_buckets, index]).decode() for index in range(num_buckets)]
 
 
-def explode_query_range(cr, query, table, alias=None, bucket_size=DEFAULT_BUCKET_SIZE, prefix=None):
+def explode_query_range(cr, query, table, alias=None, bucket_size=DEFAULT_BUCKET_SIZE, prefix=None, explode_on="id"):
     """
     Explode a query to multiple queries that can be executed in parallel.
 
@@ -315,7 +369,10 @@ def explode_query_range(cr, query, table, alias=None, bucket_size=DEFAULT_BUCKET
         )
         alias = prefix.rstrip(".")
 
-    alias = alias or table
+    if alias and re.search(r"[^0-9a-zA-Z_]", alias):
+        raise ValueError("The `alias` argument can only contain ASCII word characters")
+    # for backwards compatibility, `alias` can not be quoted by `format_query` to keep it case-insensitive
+    alias = SQLStr(alias) if alias else table
 
     if "{parallel_filter}" not in query:
         if re.search(r"\bOR\b", query, re.I):
@@ -325,14 +382,21 @@ def explode_query_range(cr, query, table, alias=None, bucket_size=DEFAULT_BUCKET
         sep_kw = " AND " if re.search(r"\sWHERE\s", query, re.M | re.I) else " WHERE "
         query += sep_kw + "{parallel_filter}"
 
-    cr.execute(format_query(cr, "SELECT min(id), max(id) FROM {}", table))
+    cr.execute(
+        format_query(cr, "SELECT min({explode_on}), max({explode_on}) FROM {table}", explode_on=explode_on, table=table)
+    )
     min_id, max_id = cr.fetchone()
     if min_id is None:
-        # empty table
+        # no matching rows.
         if on_CI():
-            # Even if there are any records, return one query to be executed to validate its correctness and avoid
+            # Even if there are no records, return one query to be executed to validate its correctness and avoid
             # scripts that pass the CI but fail in production.
-            parallel_filter = "{alias}.id IS NOT NULL".format(alias=alias)
+            parallel_filter = format_query(
+                cr,
+                "{alias}.{explode_on} IS NOT NULL",
+                alias=alias,
+                explode_on=explode_on,
+            )
             return [_explode_format(query, parallel_filter=parallel_filter)]
         else:
             return []
@@ -347,15 +411,17 @@ def explode_query_range(cr, query, table, alias=None, bucket_size=DEFAULT_BUCKET
                 cr,
                 """
                 WITH t AS (
-                    SELECT id,
-                           mod(row_number() OVER(ORDER BY id) - 1, %s) AS g
+                    SELECT {explode_on},
+                           mod(dense_rank() OVER(ORDER BY {explode_on}) - 1, %s) AS g
                       FROM {table}
-                     ORDER BY id
-                ) SELECT array_agg(id ORDER BY id) FILTER (WHERE g=0),
-                         min(id),
-                         max(id)
+                     WHERE {explode_on} IS NOT NULL
+                  ORDER BY {explode_on}
+                ) SELECT array_agg(DISTINCT {explode_on} ORDER BY {explode_on}) FILTER (WHERE g=0),
+                         min({explode_on}),
+                         max({explode_on})
                     FROM t
                 """,
+                explode_on=explode_on,
                 table=table,
             ),
             [bucket_size],
@@ -373,10 +439,20 @@ def explode_query_range(cr, query, table, alias=None, bucket_size=DEFAULT_BUCKET
         # only two buckets and the second would have at most 10% of bucket_size records.
         # Still, since the query may only be valid if there is no split, we force the usage of `prefix` in the query to
         # validate its correctness and avoid scripts that pass the CI but fail in production.
-        parallel_filter = "{alias}.id IS NOT NULL".format(alias=alias)
+        parallel_filter = format_query(
+            cr,
+            "{alias}.{explode_on} IS NOT NULL",
+            alias=alias,
+            explode_on=explode_on,
+        )
         return [_explode_format(query, parallel_filter=parallel_filter)]
 
-    parallel_filter = "{alias}.id BETWEEN %(lower-bound)s AND %(upper-bound)s".format(alias=alias)
+    parallel_filter = format_query(
+        cr,
+        "{alias}.{explode_on} BETWEEN %(lower-bound)s AND %(upper-bound)s",
+        alias=alias,
+        explode_on=explode_on,
+    )
     query = _explode_format(query.replace("%", "%%"), parallel_filter=parallel_filter)
 
     return [
@@ -384,7 +460,9 @@ def explode_query_range(cr, query, table, alias=None, bucket_size=DEFAULT_BUCKET
     ]
 
 
-def explode_execute(cr, query, table, alias=None, bucket_size=DEFAULT_BUCKET_SIZE, logger=_logger, qualifier="queries"):
+def explode_execute(
+    cr, query, table, alias=None, bucket_size=DEFAULT_BUCKET_SIZE, logger=_logger, qualifier="queries", explode_on="id"
+):
     """
     Execute a query in parallel.
 
@@ -413,6 +491,7 @@ def explode_execute(cr, query, table, alias=None, bucket_size=DEFAULT_BUCKET_SIZ
     :param str query: the query to execute.
     :param str table: name of the *main* table of the query, used to split the processing
     :param str alias: alias used for the main table in the query
+    :param str explode_on: column used to split the queries on
     :param int bucket_size: size of the buckets of ids to split the processing
     :param logger: logger used to report the progress
     :type logger: :class:`logging.Logger`
@@ -428,7 +507,7 @@ def explode_execute(cr, query, table, alias=None, bucket_size=DEFAULT_BUCKET_SIZ
     """
     return parallel_execute(
         cr,
-        explode_query_range(cr, query, table, alias=alias, bucket_size=bucket_size),
+        explode_query_range(cr, query, table, alias=alias, bucket_size=bucket_size, explode_on=explode_on),
         logger=logger,
         qualifier=qualifier,
     )
@@ -498,8 +577,20 @@ def pg_text2html(s, wrap="p"):
     )
 
 
+_JSONB_COLUMNS = {}
+if version_gte("17.0"):  # switched to jsonb in 16.0
+    _JSONB_COLUMNS[("ir_ui_view", "arch_db")] = True
+    _JSONB_COLUMNS[("ir_act_server", "name")] = True
+    _JSONB_COLUMNS[("ir_model", "name")] = True
+
+
 def get_value_or_en_translation(cr, table, column):
-    fmt = "{}->>'en_US'" if column_type(cr, table, column) == "jsonb" else "{}"
+    is_jsonb = (
+        _JSONB_COLUMNS[(table, column)]
+        if (table, column) in _JSONB_COLUMNS
+        else column_type(cr, table, column) == "jsonb"
+    )
+    fmt = "{}->>'en_US'" if is_jsonb else "{}"
     return format_query(cr, fmt, column)
 
 
@@ -534,7 +625,11 @@ def _column_info(cr, table, column):
 
 
 _COLUMNS = {}
+if version_gte("9.0"):  # since at least 8.0
+    _COLUMNS[("ir_ui_view", "mode")] = True
+
 if version_gte("10.0"):  # Since at least 9.0
+    _COLUMNS[("ir_model", "transient")] = True
     _COLUMNS[("ir_model_fields", "depends")] = True
     _COLUMNS[("ir_model_fields", "domain")] = True
     _COLUMNS[("ir_model_fields", "relation_table")] = True
@@ -564,6 +659,12 @@ if version_gte("10.0"):  # Since at least 9.0
 
     _COLUMNS[("ir_value", "res_id")] = True
 
+if version_gte("11.0"):
+    _COLUMNS[("ir_ui_view", "key")] = True
+
+if version_gte("saas~12.3"):
+    _COLUMNS[("ir_model_fields", "relation_field_id")] = True  # new in 12
+
 if version_gte("14.0"):  # Since at least 13.0
     _COLUMNS[("ir_module_module_dependency", "auto_install_required")] = True
     _COLUMNS[("ir_act_window", "src_model")] = False
@@ -580,6 +681,11 @@ if version_gte("saas~18.1"):  # Since 18.0
     _COLUMNS[("ir_filters", "embedded_parent_res_id")] = True
     _COLUMNS[("ir_act_report_xml", "domain")] = True
 
+if version_gte("saas~19.1"):
+    # ir_model.abstract has been added in saas~18.1
+    # We can only trust its presence after saas~19.1
+    _COLUMNS[("ir_model", "abstract")] = True
+
 
 def column_exists(cr, table, column):
     """
@@ -589,7 +695,49 @@ def column_exists(cr, table, column):
     :param str column: column to check
     :rtype: bool
     """
-    return _COLUMNS[(table, column)] if (table, column) in _COLUMNS else (_column_info(cr, table, column) is not None)
+    shortcut = _COLUMNS.get((table, column))
+    if shortcut is not None:
+        return shortcut
+    cr.execute(
+        """
+            SELECT
+              FROM pg_attribute a
+              JOIN pg_class c
+                ON a.attrelid = c.oid
+             WHERE NOT a.attisdropped
+               AND c.relname = %s
+               AND a.attname = %s
+        """,
+        [table, column],
+    )
+    return bool(cr.rowcount)
+
+
+def _existing_columns(cr, pairs):
+    pairs = set(pairs)
+    if not pairs:
+        return set()
+
+    result = {pair for pair in pairs if _COLUMNS.get(pair)}
+    # the pairs shortcut as non-existing are known, no need to look for them
+    to_query = [pair for pair in pairs if _COLUMNS.get(pair) is None]
+    if to_query:
+        for table, _column in to_query:
+            _validate_table(table)
+        cr.execute(
+            """
+            SELECT c.relname,
+                   a.attname
+              FROM pg_attribute a
+              JOIN pg_class c
+                ON a.attrelid = c.oid
+             WHERE NOT a.attisdropped
+               AND (c.relname, a.attname) IN %s
+            """,
+            [tuple(to_query)],
+        )
+        result.update(cr.fetchall())
+    return result
 
 
 def column_type(cr, table, column, sized=False):
@@ -600,6 +748,8 @@ def column_type(cr, table, column, sized=False):
     :param str column: column to check
     :rtype: SQL type of the column
     """
+    if _JSONB_COLUMNS.get((table, column)):
+        return "jsonb"
     nfo = _column_info(cr, table, column)
     if not nfo:
         return None
@@ -645,9 +795,10 @@ def create_column(cr, table, column, definition, **kwargs):
 
     :param str table: table of the new column
     :param str column: name of the new column
-    :param str definition: column type of the new column
+    :param str definition: column type of the new column. Use :data:`~odoo.upgrade.util.misc.AUTO`
+                           to infer the type from the `id` column of `fk_table`.
     :param bool default: default value to set on the new column
-    :param bool fk_table: if the new column if a foreign key, name of the foreign table
+    :param str fk_table: if the new column is a foreign key, name of the foreign table
     :param str on_delete_action: `ON DELETE` clause, default `NO ACTION`, only valid if
                                   the column is a foreign key.
     :return: whether the column was created
@@ -670,12 +821,17 @@ def create_column(cr, table, column, definition, **kwargs):
         fk = (
             sql.SQL("REFERENCES {}(id) ON DELETE {}")
             .format(sql.Identifier(fk_table), sql.SQL(on_delete_action))
-            .as_string(cr._cnx)
+            .as_string(cr._obj)
         )
     elif on_delete_action is not no_def:
         raise ValueError("`on_delete_action` argument can only be used if `fk_table` argument is set.")
 
-    definition = _normalize_pg_type(definition)
+    if definition is AUTO:
+        if fk_table is no_def:
+            raise ValueError("AUTO definition can only be used if `fk_table` argument is set.")
+        definition = column_type(cr, fk_table, "id")
+    else:
+        definition = _normalize_pg_type(definition)
 
     if definition == "bool" and default is no_def:
         default = False
@@ -914,26 +1070,39 @@ def get_fk(cr, table, quote_ident=True):
     :meta private: exclude from online docs
     """
     _validate_table(table)
-    funk = "quote_ident" if quote_ident else "concat"
-    q = """SELECT {funk}(cl1.relname) as table,
-                  {funk}(att1.attname) as column,
-                  {funk}(con.conname) as conname,
+    funk = SQLStr("quote_ident" if quote_ident else "")
+
+    # Optimized query: resolve the referenced relation and its `id` attnum first via a
+    # materialized CTE, before all FK constraints are checked (could be many).
+    q = """WITH target AS MATERIALIZED (
+                SELECT c.oid AS reloid,
+                       (SELECT a.attnum
+                          FROM pg_attribute a
+                         WHERE a.attrelid = c.oid
+                           AND a.attname = 'id') AS idattnum
+                  FROM pg_class c
+                 WHERE c.relname = %s
+                   AND c.relkind = 'r'
+                   AND c.relnamespace = current_schema::regnamespace
+           )
+           SELECT {funk}(cl1.relname) AS table,
+                  {funk}(att1.attname) AS column,
+                  {funk}(con.conname) AS conname,
                   con.confdeltype
-             FROM pg_constraint as con, pg_class as cl1, pg_class as cl2,
-                  pg_attribute as att1, pg_attribute as att2
-            WHERE con.conrelid = cl1.oid
-              AND con.confrelid = cl2.oid
+             FROM target t
+             JOIN pg_constraint con
+               ON con.confrelid = t.reloid
+              AND con.confkey[1] = t.idattnum
+             JOIN pg_class cl1
+               ON cl1.oid = con.conrelid
+             JOIN pg_attribute att1
+               ON att1.attrelid = con.conrelid
+              AND att1.attnum = con.conkey[1]
+            WHERE con.contype = 'f'
               AND array_lower(con.conkey, 1) = 1
-              AND con.conkey[1] = att1.attnum
-              AND att1.attrelid = cl1.oid
-              AND cl2.relname = %s
-              AND att2.attname = 'id'
               AND array_lower(con.confkey, 1) = 1
-              AND con.confkey[1] = att2.attnum
-              AND att2.attrelid = cl2.oid
-              AND con.contype = 'f'
-    """.format(funk=funk)
-    cr.execute(q, (table,))
+    """
+    cr.execute(format_query(cr, q, funk=funk), [table])
     return cr.fetchall()
 
 
@@ -969,7 +1138,7 @@ def target_of(cr, table, column):
     return cr.fetchone()
 
 
-class IndexInfo(collections.namedtuple("IndexInfo", "name on isunique isconstraint ispk")):
+class IndexInfo(collections.namedtuple("IndexInfo", "name on isunique isconstraint ispk attributes")):
     """:meta private: exclude from online docs."""
 
     def drop(self, cr):
@@ -979,7 +1148,7 @@ class IndexInfo(collections.namedtuple("IndexInfo", "name on isunique isconstrai
             cr.execute('DROP INDEX "%s"' % self.name)
 
 
-def get_index_on(cr, table, *columns):
+def get_index_on(cr, table, *columns, **kwargs):
     """
     Return an optional IndexInfo records.
 
@@ -989,16 +1158,22 @@ def get_index_on(cr, table, *columns):
 
     :meta private: exclude from online docs
     """
+    # PEP 3102 shim
+    exact_match = kwargs.pop("exact_match", True)
+    if kwargs:
+        raise TypeError("get_index_on() got an unexpected keyword argument %r" % kwargs.popitem()[0])
     _validate_table(table)
 
     if cr._cnx.server_version >= 90500:
         position = "array_position(x.indkey, x.unnest_indkey)"
     else:
-        # array_position does not exists prior postgresql 9.5
+        # array_position does not exist prior to postgresql 9.5
         position = "strpos(array_to_string(x.indkey::int4[] || 0, ','), x.unnest_indkey::varchar || ',')"
-    cr.execute(
+
+    query = format_query(
+        cr,
         """
-        SELECT name, on_, indisunique, indisconstraint, indisprimary
+        SELECT name, on_, indisunique, indisconstraint, indisprimary, attrs
           FROM (SELECT i.relname as name,
                        c.relname as on_,
                        x.indisunique,
@@ -1018,12 +1193,15 @@ def get_index_on(cr, table, *columns):
                    AND c.relname = %s
               GROUP BY 1, 2, 3, 4, 5
           ) idx
-         WHERE attrs = %s
+         WHERE attrs{} = %s
       ORDER BY indisprimary DESC
          FETCH FIRST ROW ONLY
-    """.format(position),
-        [table, list(columns)],
+        """,
+        SQLStr(position),
+        SQLStr("" if exact_match else "[1:{}]".format(len(columns))),
     )
+
+    cr.execute(query, [table, list(columns)])
     return IndexInfo(*cr.fetchone()) if cr.rowcount else None
 
 
@@ -1126,10 +1304,10 @@ class ColumnList(UserList, sql.Composable):
         >>> list(columns)
         ['id', '"field_Yx"']
 
-        >>> columns.using(alias="t").as_string(cr._cnx)
+        >>> columns.using(alias="t").as_string(cr._obj)
         '"t"."id", "t"."field_Yx"'
 
-        >>> columns.using(leading_comma=True).as_string(cr._cnx)
+        >>> columns.using(leading_comma=True).as_string(cr._obj)
         ', "id", "field_Yx"'
 
         >>> util.format_query(cr, "SELECT {} t.name FROM table t", columns.using(alias="t", trailing_comma=True))
@@ -1175,7 +1353,7 @@ class ColumnList(UserList, sql.Composable):
 
         :param list(str) list_: list of unquoted column names
         """
-        quoted = [quote_ident(c, cr._cnx) for c in list_]
+        quoted = [quote_ident(c, cr._obj) for c in list_]
         return cls(list_, quoted)
 
     def using(self, leading_comma=KEEP_CURRENT, trailing_comma=KEEP_CURRENT, alias=KEEP_CURRENT):
@@ -1254,14 +1432,15 @@ def get_columns(cr, table, ignore=("id",)):
     return ColumnList(*cr.fetchone())
 
 
-def get_common_columns(cr, table1, table2, ignore=("id",)):
+def get_common_columns(cr, table1, table2, ignore=("id",), type_check=True):
     """
     Return a list of columns present in both tables.
 
     :param str table1: first table name whose columns are retrieved
     :param str table2: second table name whose columns are retrieved
     :param list(str) ignore: list of column names to ignore in the returning list
-    :return: a list of column names present in both tables
+    :param bool type_check: only returns common columns with compatible data type
+    :return: a list of column names present in both table
     :rtype: :class:`~odoo.upgrade.util.pg.ColumnList`
     """
     _validate_table(table1)
@@ -1269,22 +1448,46 @@ def get_common_columns(cr, table1, table2, ignore=("id",)):
 
     cr.execute(
         """
-            WITH _common AS (
-                SELECT column_name
-                  FROM information_schema.columns
-                 WHERE table_schema = 'public'
-                   AND table_name IN %s
-                   AND column_name != ALL(%s)
-              GROUP BY column_name
-                HAVING count(table_name) = 2
-            )
-            SELECT coalesce(array_agg(column_name::varchar ORDER BY column_name), ARRAY[]::varchar[]),
-                   coalesce(array_agg(quote_ident(column_name) ORDER BY column_name), ARRAY[]::varchar[])
-              FROM _common
+            SELECT c.column_name,
+                   quote_ident(c.column_name),
+                   count(DISTINCT t.oid) = 1 AS same_type,
+                   count(DISTINCT t.typcategory) = 1 AS compatible
+              FROM information_schema.columns c
+              JOIN pg_type t
+                ON c.udt_name = t.typname
+             WHERE c.table_schema = 'public'
+               AND c.table_name IN %s
+               AND c.column_name != ALL(%s)
+          GROUP BY c.column_name
+            HAVING count(c.table_name) = 2
+          ORDER BY c.column_name
         """,
         [(table1, table2), list(ignore)],
     )
-    return ColumnList(*cr.fetchone())
+    cols_info = cr.fetchall()
+
+    if type_check:
+        incompatible_cols = [qname for _, qname, _, compatible in cols_info if not compatible]
+        if incompatible_cols:
+            _logger.warning(
+                "Common columns with incompatible types between %s and %s: %s",
+                table1,
+                table2,
+                ", ".join(incompatible_cols),
+            )
+        compatible_cols = [qname for _, qname, same_type, compatible in cols_info if not same_type and compatible]
+        if compatible_cols:
+            _logger.warning(
+                "Common columns with types that can be implicitly converted between %s and %s: %s",
+                table1,
+                table2,
+                ", ".join(compatible_cols),
+            )
+
+    common_columns, quoted_common_columns = zip(
+        *((name, qname) for name, qname, _, compatible in cols_info if not type_check or compatible)
+    )
+    return ColumnList(common_columns, quoted_common_columns)
 
 
 def rename_table(cr, old_table, new_table, remove_constraints=True):
@@ -1405,7 +1608,7 @@ def rename_table(cr, old_table, new_table, remove_constraints=True):
     )
     old_table_length = len(old_table)
     for (old_const,) in cr.fetchall():
-        new_const = new_table + old_const[old_table_length:]
+        new_const = make_identifier(new_table + old_const[old_table_length:])
         _logger.info("Renaming constraint %r to %r", old_const, new_const)
         cr.execute(
             sql.SQL("ALTER TABLE {} RENAME CONSTRAINT {} TO {}").format(
@@ -1501,10 +1704,19 @@ def update_m2m_tables(cr, old_table, new_table, ignored_m2ms=()):
     if old_table == new_table or not version_gte("10.0"):
         return
     ignored_m2ms = set(ignored_m2ms)
-    for orig_m2m_table in get_m2m_tables(cr, new_table):
+    for orig_m2m_table, _, _, other_table in get_m2m_on(cr, new_table):
         if orig_m2m_table in ignored_m2ms:
             continue
         m = re.match(r"^(x_|)(?:(\w+)_{0}|{0}_(\w+))_rel$".format(re.escape(old_table)), orig_m2m_table)
+        if new_table == other_table:
+            # self-referencing m2m: table and column names can't be derived.
+            if m:
+                _logger.warning(
+                    "Possibly missing rename of self-referencing m2m table %s referencing table %r",
+                    orig_m2m_table,
+                    old_table,
+                )
+            continue
         if m:
             m2m_table = "{}{}_{}_rel".format(m.group(1), *sorted([m.group(2) or m.group(3), new_table]))
             # Due to the 63 chars limit in generated constraint names, for long table names the FK
@@ -1744,31 +1956,66 @@ def get_m2m_tables(cr, table):
 
     :meta private: exclude from online docs
     """
+    warnings.warn(
+        "`get_m2m_tables` has been deprecated in favor of `get_m2m_on`.",
+        category=DeprecationWarning,
+        stacklevel=2,
+    )
+    return [r[0] for r in get_m2m_on(cr, table)]
+
+
+def get_m2m_on(cr, table):
+    """
+    Return a list of m2m tables associated with `table`.
+
+    We identify as m2m table all tables that have only two columns, both of which are FKs.
+    This function will return m2m tables for which one FK points to `table`.
+
+    .. note::
+
+        M2m tables are returned only once. Regardless of whether multiple foreign keys
+        are defined on the same columns or whether both columns of the m2m refer to
+        `table`. In the second case, the columns are returned in alphabetical order.
+
+    :return: list of (m2m_table, fk_col_to_table, other_fk_col, other_table) tuples
+    """
     _validate_table(table)
     query = """
-        WITH two_cols AS (
-                SELECT t.oid
-                  FROM pg_class t
-                  JOIN pg_attribute a ON a.attrelid=t.oid
-                 WHERE t.relkind='r' AND a.attnum>0
-                 GROUP BY t.oid
-                HAVING count(*)=2
-               )
-        SELECT DISTINCT t.relname
-          FROM pg_class t
-          JOIN two_cols tc ON t.oid=tc.oid
-          JOIN pg_attribute a1 ON a1.attrelid=t.oid AND a1.attnum>0
-          JOIN pg_constraint c1 ON c1.conrelid=t.oid AND c1.contype='f' AND a1.attnum=any(c1.conkey)
-               AND array_length(c1.conkey, 1)=1
-          JOIN pg_attribute a2 ON a2.attrelid=t.oid AND a2.attnum>0 AND a1.attnum!=a2.attnum
-          JOIN pg_constraint c2 ON c2.conrelid=t.oid AND c2.contype='f' AND a2.attnum=any(c2.conkey)
-               AND array_length(c1.conkey, 1)=1
-          JOIN pg_class the_table ON c1.confrelid=the_table.oid
-         WHERE the_table.relkind='r' AND the_table.relname=%s
+        SELECT rel.relname, MIN(a1.attname), MAX(a2.attname), other_table.relname
+          FROM pg_class rel
+          JOIN pg_constraint f1
+            ON f1.conrelid = rel.oid
+           AND f1.contype = 'f'
+           AND f1.confrelid = to_regclass(%s)
+           AND ARRAY_LENGTH(f1.conkey, 1) = 1
+          JOIN pg_constraint f2
+            ON f2.conrelid = rel.oid
+            -- avoid matching duplicates of f1 (or f1 itself)
+           AND f2.conkey != f1.conkey
+           AND f2.contype = 'f'
+           AND ARRAY_LENGTH(f2.conkey, 1) = 1
+          JOIN pg_class other_table
+            ON other_table.oid = f2.confrelid
+           AND other_table.relkind = 'r'
+          JOIN pg_attribute a1
+            ON a1.attrelid = rel.oid
+           AND a1.attnum = f1.conkey[1]
+          JOIN pg_attribute a2
+            ON a2.attrelid = rel.oid
+           AND a2.attnum = f2.conkey[1]
+         WHERE rel.relkind = 'r'
+           AND (
+                   SELECT COUNT(*)
+                     FROM pg_attribute a
+                    WHERE a.attrelid = rel.oid
+                      AND NOT a.attisdropped
+                      AND a.attnum > 0
+               ) = 2
+      GROUP BY rel.relname, other_table.relname
     """
 
     cr.execute(query, [table])
-    return [row[0] for row in cr.fetchall()]
+    return cr.fetchall()
 
 
 class named_cursor(object):

@@ -6,6 +6,8 @@ import os
 from .const import ENVIRON, NEARLYWARN
 from .misc import parse_version, version_gte
 
+__all__ = ["direct_inherit_parents", "for_each_inherit", "inherit_children", "inherit_parents"]
+
 _logger = logging.getLogger(__name__)
 
 
@@ -29,15 +31,26 @@ if version_gte("saas~17.1"):
           GROUP BY p.model
         """
         )
-        return frozendict(
-            {
-                parent: [
-                    Inherit(model=model, born=base_version, dead=None, via=via)
-                    for model, via in zip(children, vias, strict=True)
+        data = {
+            parent: [
+                Inherit(model=model, born=base_version, dead=None, via=via)
+                for model, via in zip(children, vias, strict=True)
+            ]
+            for parent, children, vias in cr.fetchall()
+        }
+
+        if base_version < parse_version("saas~18.3"):
+            # Until saas~18.2, `ir.cron` inherits from `ir.actions.server` only through its delegate=True
+            # `ir_actions_server_id` field, without an explicit `_inherits`. Such inherits are reflected into
+            # `ir_model_inherit` since https://github.com/odoo/odoo/commit/b70068de0552f87391d885d28d5446e9a81dc7a
+            # (saas~17.4 to saas~18.2), but only once `base` is updated afterwards: the row may be missing.
+            # From saas~18.3, `ir.cron` declares an explicit `_inherits`, which is always reflected.
+            existing = data.get("ir.actions.server", [])
+            if not any(inh.model == "ir.cron" for inh in existing):
+                data["ir.actions.server"] = existing + [
+                    Inherit(model="ir.cron", born=parse_version("10.saas~14"), dead=None, via="ir_actions_server_id")
                 ]
-                for parent, children, vias in cr.fetchall()
-            }
-        )
+        return frozendict(data)
 
 else:
     from ._inherit import inheritance_data
@@ -48,8 +61,8 @@ else:
 
 def _get_base_version(cr):
     # base_version is normally computed in `base/0.0.0/pre-base_version.py` (and symlinks)
-    # However, if theses scripts are used to upgrade custom modules afterward (like the P.S. do),
-    # as the `base` module not being updated, the *base_version* MUST be set as an environment variable.
+    # However, if these scripts are used to upgrade custom modules afterward (like the P.S. do),
+    # as the `base` module is not being updated, the *base_version* MUST be set as an environment variable.
     bv = ENVIRON.get("__base_version")
     if bv:
         return bv
@@ -91,6 +104,52 @@ def for_each_inherit(cr, model, skip=(), interval="[)"):
             continue
         if cmp_(inh):
             yield inh
+
+
+def inherit_children(cr, model, skip=(), interval="[)"):
+    """
+    Recursively yield the names of all the models inheriting from a model.
+
+    Both types of inheritance (`_inherit` and `_inherits`) are followed. This is the
+    counterpart of :func:`~odoo.upgrade.util.inherit.inherit_parents`.
+
+    The models are yielded depth-first, in the same order as the one obtained by calling
+    :func:`~odoo.upgrade.util.inherit.for_each_inherit` recursively. Each model is yielded
+    only once, even when it inherits from `model` via multiple paths. `model` itself is
+    never yielded.
+
+    .. example::
+
+       .. code-block:: python
+
+          >>> "res.users" in util.inherit_children(cr, "res.partner")
+          True
+
+          # handle a model and all its inheriting models at once
+          >>> models = ["mail.thread"] + list(util.inherit_children(cr, "mail.thread"))
+
+    :param str model: name of the model to search the inheriting models of
+    :param list(str) or str skip: models to ignore, use `"*"` to ignore all of them (nothing
+                                  is yielded). The models inheriting from an ignored model
+                                  are also ignored, unless they inherit from `model` via
+                                  another model that is not ignored.
+    :param str interval: only the inheritances existing in the version being upgraded from
+                         are followed, this tells which bounds of the versions range of an
+                         inheritance are inclusive: `"[)"` (default), `"[]"`, `"(]"` or `"()"`
+    :return: names of the inheriting models
+    :rtype: typing.Iterator[str]
+    """
+    seen = set()
+    todo = [model]
+    while todo:
+        current = todo.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        if current != model:
+            yield current
+        # reversed to yield the models in the same order as a recursive traversal
+        todo.extend(reversed([inh.model for inh in for_each_inherit(cr, current, skip=skip, interval=interval)]))
 
 
 def direct_inherit_parents(cr, model, skip=(), interval="[)"):

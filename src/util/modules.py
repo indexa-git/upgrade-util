@@ -48,11 +48,42 @@ from .const import ENVIRON, NEARLYWARN
 from .exceptions import MigrationError, SleepyDeveloperError, UnknownModuleError, UpgradeWarning
 from .fields import remove_field
 from .helpers import _validate_model, table_of_model
-from .misc import on_CI, parse_version, str2bool, version_gte
+from .misc import get_modules, on_CI, parse_version, str2bool, version_gte
 from .models import delete_model
 from .orm import env, flush
 from .pg import SQLStr, column_exists, format_query, table_exists, target_of
-from .records import ref, remove_group, remove_menus, remove_records, remove_view, replace_record_references_batch
+from .records import (
+    ref,
+    remove_group,
+    remove_menus,
+    remove_records,
+    remove_view,
+    rename_xmlid,
+    replace_record_references_batch,
+)
+
+__all__ = [
+    "INSTALLED_MODULE_STATES",
+    "force_install_module",
+    "force_migration_of_fresh_module",
+    "force_upgrade_of_fresh_module",
+    "merge_module",
+    "module_auto_install",
+    "module_deps_diff",
+    "module_installed",
+    "modules_auto_discovery",
+    "modules_installed",
+    "move_model",
+    "new_module",
+    "new_module_dep",
+    "remove_module",
+    "remove_module_deps",
+    "remove_theme",
+    "rename_module",
+    "trigger_auto_install",
+    "uninstall_module",
+    "uninstall_theme",
+]
 
 INSTALLED_MODULE_STATES = ("installed", "to install", "to upgrade")
 _logger = logging.getLogger(__name__)
@@ -116,7 +147,7 @@ def modules_installed(cr, *modules):
     """
     Return whether *all* given modules are installed.
 
-    :param list(str) modules: names of the modules to check
+    :param str modules: one or more module names to check (variadic)
     :rtype: bool
 
     .. note::
@@ -198,7 +229,7 @@ def uninstall_module(cr, module):
     model_ids, field_ids, menu_ids = [], [], []
 
     # some models' data needs to be remove before or after others.
-    firsts = ["ir.rule"]
+    firsts = ["ir.rule", "ir.access"]
     lasts = ["ir.actions.server"]
 
     cr.execute(
@@ -425,7 +456,7 @@ def rename_module(cr, old, new):
 
 
 @_warn_usage_outside_base
-def merge_module(cr, old, into, update_dependers=True):
+def merge_module(cr, old, into, update_dependers=True, xmlid_mapping=None):
     """
     Merge a module into another.
 
@@ -433,13 +464,19 @@ def merge_module(cr, old, into, update_dependers=True):
     destination module.
 
     .. warning::
-       This functions does not remove any record, but it removes xml_ids from the source
-       module with a conflicting name in the destination module.
+       This functions does not remove any record. It removes XMLIDs from the source
+       module with a conflicting name in the destination module, unless explicitly renamed
+       via ``xmlid_mapping`` parameter.
 
     :param str old: name of the module to be merged
     :param str into: name of the module to merge into
     :param bool update_dependers: whether the dependencies of modules that depend on `old`
                                   are updated
+    :param dict xmlid_mapping: optional ``{old_name: new_name}`` mapping of XMLIDs to
+                               rename as part of the merge. Use this when an XMLID from
+                               `old` would otherwise collide by *name* with one already
+                               present in `into`.
+                               See :func:`~odoo.upgrade.util.records.rename_xmlid`
     """
     cr.execute("SELECT name, id FROM ir_module_module WHERE name IN %s", [(old, into)])
     mod_ids = dict(cr.fetchall())
@@ -470,6 +507,14 @@ def merge_module(cr, old, into, update_dependers=True):
 
     if into not in mod_ids:
         raise UnknownModuleError(into)
+
+    if xmlid_mapping and any("." in k or "." in v for k, v in xmlid_mapping.items()):
+        raise SleepyDeveloperError(
+            "The `xmlid_mapping` argument must not contain fully-qualified xmlids, only the local names"
+        )
+
+    for xmlid_old, xmlid_new in (xmlid_mapping or {}).items():
+        rename_xmlid(cr, "{}.{}".format(old, xmlid_old), "{}.{}".format(into, xmlid_new), on_collision="merge")
 
     def _up(table, old, new):
         cr.execute(
@@ -1104,7 +1149,7 @@ def _trigger_auto_discovery(cr):
     existing = dict(cr.fetchall())
 
     graph = {}
-    for module in odoo.modules.get_modules():
+    for module in get_modules():
         manifest = get_manifest(module)
         graph[module] = (
             set(manifest["depends"]),
@@ -1264,6 +1309,7 @@ def move_model(cr, model, from_module, to_module, move_data=False, keep=()):
     update_imd("ir.model.relation", path="model.model")
     update_imd("ir.rule", path="model_id.model")
     update_imd("ir.model.access", path="model_id.model")
+    update_imd("ir.access", path="model_id.model")
     update_imd("ir.ui.view", path="model")
     update_imd("ir.actions.act_window", path="res_model")
     update_imd("ir.actions.server", path="model_id.model")

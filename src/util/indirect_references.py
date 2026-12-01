@@ -2,7 +2,14 @@
 import collections
 
 from .helpers import model_of_table, table_of_model
-from .pg import SQLStr, column_exists, table_exists
+from .pg import SQLStr, _existing_columns, table_exists
+
+__all__ = [
+    "IndirectReference",
+    "generate_indirect_reference_cleaning_queries",
+    "indirect_references",
+    "res_model_res_id",
+]
 
 
 class IndirectReference(
@@ -48,11 +55,12 @@ INDIRECT_REFERENCES = [
     _IR("ir_model_fields", "relation", None),  # destination of a relation field
     _IR("ir_model_data", "model", "res_id"),
     _IR("ir_filters", "model_id", None, set_unknown=True),  # YUCK!, not an id
-    # duplicated for versions where the `res_id` column does not exists
+    # duplicated for versions where the `res_id` column does not exist
     _IR("ir_filters", "model_id", "embedded_parent_res_id"),
     _IR("ir_exports", "resource", None),
     _IR("ir_ui_view", "model", None, set_unknown=True),
     _IR("ir_values", "model", "res_id"),
+    _IR("ir_values", "model", None),
     _IR("wkf_transition", "trigger_model", None),
     _IR("wkf_triggers", "model", None),
     _IR("ir_model_fields_anonymization", "model_name", None),
@@ -70,7 +78,7 @@ INDIRECT_REFERENCES = [
     _IR("iap_extracted_words", "res_model", "res_id"),
     _IR("mail_template", "model", None, set_unknown=True),  # model renamed in saas~6
     _IR("mail_activity", "res_model", "res_id", "res_model_id"),
-    _IR("mail_activity_type", "res_model", None),
+    _IR("mail_activity_type", "res_model", None, set_unknown=True),
     _IR("mail_alias", None, "alias_force_thread_id", "alias_model_id"),
     _IR("mail_alias", None, "alias_parent_thread_id", "alias_parent_model_id"),
     _IR("mail_followers", "res_model", "res_id"),
@@ -102,25 +110,33 @@ INDIRECT_REFERENCES = [
 
 
 def indirect_references(cr, bound_only=False):
+    columns_to_check = {("ir_model_fields", "company_dependent")} | {
+        (ir.table, column)
+        for ir in INDIRECT_REFERENCES
+        for column in (ir.res_id, ir.res_model, ir.res_model_id)
+        if column
+    }
+    existing = _existing_columns(cr, columns_to_check)
+
     for ir in INDIRECT_REFERENCES:
         if bound_only and not ir.res_id:
             continue
-        if ir.res_id and not column_exists(cr, ir.table, ir.res_id):
+        if ir.res_id and (ir.table, ir.res_id) not in existing:
             continue
 
         # some `res_model/res_model_id` combination may change between
         # versions (i.e. rating_rating.res_model_id was added in saas~15).
         # we need to verify existence of columns before using them.
-        if ir.res_model and not column_exists(cr, ir.table, ir.res_model):
+        if ir.res_model and (ir.table, ir.res_model) not in existing:
             ir = ir._replace(res_model=None)  # noqa: PLW2901
-        if ir.res_model_id and not column_exists(cr, ir.table, ir.res_model_id):
+        if ir.res_model_id and (ir.table, ir.res_model_id) not in existing:
             ir = ir._replace(res_model_id=None)  # noqa: PLW2901
         if not ir.res_model and not ir.res_model_id:
             continue
 
         yield ir
 
-    if column_exists(cr, "ir_model_fields", "company_dependent"):
+    if ("ir_model_fields", "company_dependent") in existing:
         cr.execute(
             """
             SELECT model, name, relation
