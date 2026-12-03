@@ -76,8 +76,7 @@ def uninstall_modules(cr):
         "odoo_document_printer",
         # no longer used; no code in 19.0
         "l10n_do_document_pools_pre_migration_scripts",
-        # EPIC BIM modules discarded during the 13.0 -> 19.0 migration; folder_view and
-        # hierarchy_view only provide the views used by bim.concepts
+        # EPIC BIM modules discarded during the 13.0 -> 19.0 migration;
         "bim_code_product",
         "bim_crm",
         "bim_gantt_view_community",
