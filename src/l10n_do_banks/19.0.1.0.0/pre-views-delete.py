@@ -77,6 +77,8 @@ def migrate(cr, version):
         # l10n_do_accounting
         'l10n_do_accounting.view_account_move_filter',
         'l10n_do_accounting.view_invoice_tree',
+        'l10n_do_document_pools.poll_sequence_view_form',
+        'l10n_do_document_pools.poll_sequence_view_tree',
         # l10n_do_ecf_invoicing
         'l10n_do_ecf_invoicing.l10n_do_account_journal_document_type_view_tree',
         'l10n_do_ecf_invoicing.view_invoice_tree',

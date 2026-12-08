@@ -19,6 +19,58 @@ def ensure_compensation_columns(cr):
             cr.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type} DEFAULT {default}")
 
 
+def _referenced(cr, table, record_id, ignored=()):
+    for ref_table, ref_column, _, _ in util.get_fk(cr, table, quote_ident=False):
+        if (ref_table, ref_column) in ignored:
+            continue
+        query = util.format_query(cr, "SELECT 1 FROM {} WHERE {} = %s LIMIT 1", ref_table, ref_column)
+        cr.execute(query, [record_id])
+        if cr.rowcount:
+            return True
+    return False
+
+
+def _module_xmlids(cr, model, modules):
+    cr.execute(
+        """
+        SELECT module, name, res_id
+          FROM ir_model_data
+         WHERE model = %s
+           AND module = ANY(%s)
+        """,
+        [model, list(modules)],
+    )
+    return cr.fetchall()
+
+
+def _keep_record(cr, module, name, record_id):
+    new_xmlid = f"__export__.{module}_{name}"
+    util.rename_xmlid(cr, f"{module}.{name}", new_xmlid, noupdate=True)
+    _logger.info("Kept %s.%s (id %s) as %s", module, name, record_id, new_xmlid)
+
+
+def keep_used_records(cr, modules):
+    kept_products = []
+    for module, name, product_id in _module_xmlids(cr, "product.product", modules):
+        if _referenced(cr, "product_product", product_id):
+            _keep_record(cr, module, name, product_id)
+            kept_products.append(product_id)
+
+    for module, name, template_id in _module_xmlids(cr, "product.template", modules):
+        cr.execute(
+            "SELECT 1 FROM product_product WHERE product_tmpl_id = %s AND id = ANY(%s::int[])",
+            [template_id, kept_products],
+        )
+        if cr.rowcount or _referenced(
+            cr, "product_template", template_id, ignored={("product_product", "product_tmpl_id")}
+        ):
+            _keep_record(cr, module, name, template_id)
+
+    for module, name, uom_id in _module_xmlids(cr, "uom.uom", modules):
+        if _referenced(cr, "uom_uom", uom_id):
+            _keep_record(cr, module, name, uom_id)
+
+
 def uninstall_modules(cr):
     """Uninstall modules that are no longer needed or compatible with version 19.0."""
     modules_to_uninstall = [
@@ -89,6 +141,8 @@ def uninstall_modules(cr):
         "folder_view",
         "hierarchy_view",
     ]
+
+    keep_used_records(cr, modules_to_uninstall)
 
     _logger.info("Starting uninstall process for %d modules.", len(modules_to_uninstall))
 
