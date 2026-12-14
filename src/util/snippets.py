@@ -1,3 +1,4 @@
+import collections
 import concurrent
 import contextlib
 import enum
@@ -11,16 +12,18 @@ from concurrent.futures import ProcessPoolExecutor
 from lxml import etree, html
 from psycopg2 import sql
 from psycopg2.extensions import quote_ident
-from psycopg2.extras import Json
+from psycopg2.extras import Json, execute_batch
 
 with contextlib.suppress(ImportError):
     from odoo import sql_db
 
 from .const import NEARLYWARN
 from .helpers import table_of_model
-from .misc import log_progress, make_pickleable_callback, version_gte
+from .misc import get_max_workers, log_progress, make_pickleable_callback, version_gte
 from .modules import INSTALLED_MODULE_STATES
-from .pg import SQLStr, column_exists, column_type, format_query, get_max_workers, table_exists
+from .pg import SQLStr, _existing_columns, column_type, format_query
+
+__all__ = ["convert_html_columns", "convert_html_content", "get_html_fields", "html_fields"]
 
 _logger = logging.getLogger(__name__)
 utf8_parser = html.HTMLParser(encoding="utf-8")
@@ -92,6 +95,7 @@ def get_regex_from_snippets_list(snippets):
 class FieldScope(enum.Enum):
     ALL = 1
     SNIPPETS = 2
+    WEBSITE = 3
 
 
 def get_html_fields(cr):
@@ -147,33 +151,60 @@ def _html_fields(cr, modules):
                AND f.model NOT IN ('mail.message', 'mail.mail')
           GROUP BY f.model, f.name
         )
-        SELECT model, array_agg(name ORDER BY name)
+        SELECT model, array_agg(name)
           FROM _fields
       GROUP BY model
-      ORDER BY model
         """,
         SQLStr(module_cte),
         SQLStr(extra_join),
     )
 
     cr.execute(query, {"root_modules": modules, "states": INSTALLED_MODULE_STATES})
-    for model, columns in cr.fetchall():
-        table = table_of_model(cr, model)
-        if not table_exists(cr, table):
-            # an SQL VIEW
-            continue
-        existing_columns = [column for column in columns if column_exists(cr, table, column)]
-        if existing_columns:
-            yield table, existing_columns
+    data = {table_of_model(cr, model): columns for model, columns in cr.fetchall()}
+    if not data:
+        return
+
+    # the models backed by an SQL VIEW are skipped, only keep the base tables
+    cr.execute(
+        """
+        SELECT c.relname
+          FROM pg_class c
+          JOIN pg_namespace n
+            ON n.oid = c.relnamespace
+         WHERE c.relname IN %s
+           AND c.relkind IN ('r', 'p')
+           AND n.nspname = current_schema
+        """,
+        [tuple(data)],
+    )
+    valid_tables = {table for (table,) in cr.fetchall()}
+
+    existing = _existing_columns(
+        cr, ((table, column) for table, columns in data.items() if table in valid_tables for column in columns)
+    )
+    table_columns = collections.defaultdict(list)
+    for table, column in existing:
+        table_columns[table].append(column)
+
+    # sorted output for determinism
+    for table in sorted(table_columns):
+        yield table, sorted(table_columns[table])
 
 
-def html_fields(cr):
-    return _html_fields(cr, modules=None)
+def html_fields(cr, scope=FieldScope.ALL):
+    if scope == FieldScope.ALL:
+        root_modules = None
+    elif scope == FieldScope.SNIPPETS:
+        root_modules = ["html_builder"] if version_gte("19.0") else ["website", "mass_mailing"]
+    elif scope == FieldScope.WEBSITE:
+        root_modules = ["website"]
+    else:
+        raise ValueError(scope)
+    return _html_fields(cr, modules=root_modules)
 
 
 def snippet_fields(cr):
-    root_modules = ["html_builder"] if version_gte("19.0") else ["website", "mass_mailing"]
-    return _html_fields(cr, modules=root_modules)
+    return html_fields(cr, scope=FieldScope.SNIPPETS)
 
 
 def parse_style(attr):
@@ -297,8 +328,8 @@ class Convertor:
         # improved interface: caller passes a query for us to fetch input rows, convert and update them
         with sql_db.db_connect(self.dbname).cursor() as cr:
             cr.execute(row_or_query)
-            for changes in filter(None, map(self._convert_row, cr.fetchall())):
-                cr.execute(self.update_query, changes)
+            # one round trip per page of updates instead of one per row
+            execute_batch(cr._obj, self.update_query, filter(None, map(self._convert_row, cr.fetchall())))
         return None
 
     def _convert_row(self, row):
@@ -345,15 +376,16 @@ def convert_html_columns(cr, table, columns, converter_callback, where_column="I
     select = ", ".join(f'"{column}"' for column in columns)
     where = " OR ".join(f'"{column}"{converters[column]} {where_column}' for column in columns)
 
+    # Fetch each chunk by its ids: re-applying `where` on an id range would rescan the whole range,
+    # which for sparse matches is most of the table.
     base_select_query = f"""
         SELECT id, {select}
           FROM {table}
-         WHERE ({where})
-           AND ({extra_where})
+         WHERE id = ANY(%s)
     """
     split_queries = [
-        (base_select_query + "\n       AND id BETWEEN {} AND  {}".format(*x))
-        for x in determine_chunk_limit_ids(cr, table, columns, "({}) AND ({})".format(where, extra_where))
+        cr.mogrify(base_select_query, [ids]).decode()
+        for ids in _determine_chunk_ids(cr, table, columns, "({}) AND ({})".format(where, extra_where))
     ]
     if not split_queries:
         return
@@ -391,7 +423,7 @@ if sys.version_info < (3, 7):
         raise RuntimeError("This function only works on python >= 3.7 (Odoo 15 minimum)")
 
 
-def determine_chunk_limit_ids(cr, table, column_arr, where):
+def _chunk_by_size(cr, table, column_arr, where, aggregate):
     bytes_per_chunk = 10 * 1024 * 1024
     columns = ", ".join(quote_ident(column, cr._cnx) for column in column_arr if column != "id")
     cr.execute(
@@ -401,10 +433,19 @@ def determine_chunk_limit_ids(cr, table, column_arr, where):
                     sum(pg_column_size(({columns}, id))) OVER (ORDER BY id) / {bytes_per_chunk} AS chunk
                FROM {table}
               WHERE {where}
-         ) SELECT min(id), max(id) FROM info GROUP BY chunk
+         ) SELECT {aggregate} FROM info GROUP BY chunk
          """
     )
     return cr.fetchall()
+
+
+def determine_chunk_limit_ids(cr, table, column_arr, where):
+    return _chunk_by_size(cr, table, column_arr, where, "min(id), max(id)")
+
+
+def _determine_chunk_ids(cr, table, column_arr, where):
+    # ids as an array literal (text): far lighter than a Python list of ints on big tables
+    return [ids for (ids,) in _chunk_by_size(cr, table, column_arr, where, "array_agg(id ORDER BY id)::text")]
 
 
 def convert_html_content(
@@ -426,6 +467,8 @@ def convert_html_content(
         - "~* '\yabc.*xyz\y'"
     :param FieldScope scope: if `FieldScope.SNIPPETS`, only process HTML fields defined by
                              modules that depend on the snippet-engine module (version dependent).
+                             If `FieldScope.WEBSITE`, only process HTML fields defined by modules
+                             that depend on website.
     :param dict kwargs: extra keyword arguments to pass to :func:`convert_html_column`
     """
     if hasattr(converter_callback, "for_html"):  # noqa: SIM108
@@ -434,8 +477,7 @@ def convert_html_content(
         # trust the given converter to handle HTML
         html_converter = converter_callback
 
-    fields_iterator = snippet_fields if scope == FieldScope.SNIPPETS else html_fields
-    for table, columns in fields_iterator(cr):
+    for table, columns in html_fields(cr, scope=scope):
         convert_html_columns(cr, table, columns, html_converter, where_column=where_column, **kwargs)
 
     if hasattr(converter_callback, "for_qweb"):

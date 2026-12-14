@@ -9,6 +9,8 @@ import lxml
 from .exceptions import SleepyDeveloperError
 from .misc import splitlines, version_between, version_gte
 
+__all__ = ["FieldsPathPart", "model_of_table", "resolve_model_fields_path", "table_of_model"]
+
 _logger = logging.getLogger(__name__.rpartition(".")[0])
 
 _VALID_MODELS = frozenset(
@@ -21,6 +23,15 @@ _VALID_MODELS = frozenset(
         "o2m_readonly_subfield_child",
         "o2m_changes_parent",
         "o2m_changes_children",
+        # test_inherit
+        "test_mother_underscore",
+        "test_inherit_daughter",
+        "test_inherit_property",
+        "test_inherit_parent",
+        "test_inherit_child",
+        "test_inherit_mixin",
+        # test_orm
+        "test_ir_qweb_fields",
     }
     | ({"l10n_pl_tax_office"} if version_between("16.0", "17.0") else set())
     | {m.strip() for m in os.getenv("UPG_VALID_MODELS", "").split(";")} - {""}
@@ -71,6 +82,9 @@ def table_of_model(cr, model):
         project.task.stage.personal project_task_user_rel
 
         esg.metric.to.survey.question esg_metric_to_survey_question_rel
+
+        # website_sale >=19.5
+        product.stock.notification product_stock_notification_rel
     """.format(gte_saas13_lte_saas14_3="" if version_gte("9.saas~13") and not version_gte("saas~14.3") else "#")
         )
     )
@@ -109,6 +123,9 @@ def model_of_table(cr, table):
         project_task_user_rel project.task.stage.personal
 
         esg_metric_to_survey_question_rel esg.metric.to.survey.question
+
+        # website_sale >=19.5
+        product_stock_notification_rel product.stock.notification
     """.format(
                 action_report_model="ir.actions.report" if version_gte("10.saas~17") else "ir.actions.report.xml",
                 gte_saas13_lte_saas14_3="" if version_gte("9.saas~13") and not version_gte("saas~14.3") else "#",

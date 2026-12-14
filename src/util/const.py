@@ -7,6 +7,7 @@ try:
 except ImportError:
     from openerp import netsvc
 
+__all__ = ["BIG_TABLE_THRESHOLD", "ENVIRON", "NEARLYWARN"]
 
 # migration environ, used to share data between scripts
 ENVIRON = {
@@ -16,6 +17,7 @@ ENVIRON = {
     "__modules_to_skip_autoinstall": set(),
     "__fix_fk_allowed_cascade": [],
     "__no_model_data_delete": {},
+    "__once_ran": set(),
 }
 
 NEARLYWARN = 25  # between info and warning; appear on runbot build page

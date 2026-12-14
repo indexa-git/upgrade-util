@@ -139,6 +139,8 @@ except ImportError:
 from . import util
 from .util import json
 
+__all__ = ["IntegrityCase", "UnitTestCase", "UpgradeCase", "change_version", "parametrize"]
+
 _logger = logging.getLogger(__name__)
 
 DATA_TABLE = "upgrade_test_data"
@@ -191,7 +193,7 @@ def parametrize(argvalues):
     return decorator
 
 
-def _create_meta(sequence: int, *tags: str) -> type:
+def _create_meta(sequence: int, *tags: str, **kwargs) -> type:
     if MetaCase:
 
         class UpgradeMetaCase(MetaCase):
@@ -211,7 +213,7 @@ def _create_meta(sequence: int, *tags: str) -> type:
         return UpgradeMetaCase("UpgradeMetaCase", (), {})
     else:
 
-        class UpgradeMetaCase(BaseCase):
+        class UpgradeMetaCase(kwargs.get("base", BaseCase)):
             def __init_subclass__(cls):
                 super().__init_subclass__()
 
@@ -411,9 +413,9 @@ class UpgradeCommon(BaseCase):
         super().setUp()
         self._setup_registry()
         self.cr = self.registry.cursor()
+        self.addCleanup(self.cr.close)
         self.env = api.Environment(self.cr, SUPERUSER_ID, {})
         self.addCleanup(self.env.transaction.clear if util.version_gte("15.0") else self.env.clear)
-        self.addCleanup(self.cr.close)
 
     # could be reworked that to either call prepare or check in a unique test_method
     # -> but in this case impossible to filter on prepare or check with test_tags
@@ -583,6 +585,7 @@ class UpgradeCase(UpgradeCommon, _create_meta(10, "upgrade_case")):
     """
 
     def __init_subclass__(cls, abstract=False):
+        super().__init_subclass__()
         cls._abstract = abstract
         if not abstract and (not hasattr(cls, "prepare") or not hasattr(cls, "check")):
             _logger.error("%s (UpgradeCase) must define prepare and check methods", cls.__name__)
@@ -591,9 +594,24 @@ class UpgradeCase(UpgradeCommon, _create_meta(10, "upgrade_case")):
         super(UpgradeCase, self).test_prepare()
         self.cr.commit()
 
+    if util.version_gte("saas~19.4"):
+
+        def _setup_registry(self):
+            super()._setup_registry()
+
+            def get_sequences(cr):
+                return self.registry.registry_sequence, {
+                    name: val[0] for name, val in self.registry.registry_caches__.items()
+                }
+
+            self.enterContext(patch.object(self.registry, "get_sequences", get_sequences))
+
+
+__base = TransactionCase if util.version_gte("saas~19.1") else BaseCase
+
 
 # pylint: disable=inherit-non-class
-class IntegrityCase(UpgradeCommon, _create_meta(20, "integrity_case")):
+class IntegrityCase(UpgradeCommon, _create_meta(20, "integrity_case", base=__base)):
     """
     Test case for validating upgrade invariants.
 
@@ -620,6 +638,7 @@ class IntegrityCase(UpgradeCommon, _create_meta(20, "integrity_case")):
     message = "Invariant check fail"
 
     def __init_subclass__(cls, abstract=False):
+        super().__init_subclass__()
         cls._abstract = abstract
         if not abstract and not hasattr(cls, "invariant"):
             _logger.error("%s (IntegrityCase) must define an invariant method", cls.__name__)
