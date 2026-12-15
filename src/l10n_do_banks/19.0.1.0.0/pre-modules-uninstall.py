@@ -140,6 +140,16 @@ def uninstall_modules(cr):
         "base_bim_2",
         "folder_view",
         "hierarchy_view",
+        "account_rest_api",
+        "partner_rest_api",
+        "payment_rest_api",
+        "product_rest_api",
+        "purchase_rest_api",
+        "base_rest",
+        "restapi",
+        "base_patch",
+        "bi_all_in_one_hide",
+        "generic_read_only_user_app",
     ]
 
     keep_used_records(cr, modules_to_uninstall)
