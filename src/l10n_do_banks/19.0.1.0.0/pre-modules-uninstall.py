@@ -150,6 +150,9 @@ def uninstall_modules(cr):
         "base_patch",
         "bi_all_in_one_hide",
         "generic_read_only_user_app",
+        "account_purchase_discount",
+        "account_discount",
+        "web_digital_sign",
     ]
 
     keep_used_records(cr, modules_to_uninstall)
