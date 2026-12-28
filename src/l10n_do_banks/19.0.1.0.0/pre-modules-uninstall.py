@@ -87,6 +87,18 @@ def uninstall_modules(cr):
         "base_bim_2",
         "folder_view",
         "hierarchy_view",
+        "account_rest_api",
+        "partner_rest_api",
+        "payment_rest_api",
+        "product_rest_api",
+        "purchase_rest_api",
+        "restapi",
+        "account_purchase_discount",
+        "account_discount",
+        "base_patch",
+        "bi_all_in_one_hide",
+        "generic_read_only_user_app",
+        "web_digital_sign",
     ]
 
     _logger.info("Starting uninstall process for %d modules.", len(modules_to_uninstall))
