@@ -3,7 +3,7 @@
 Reads the ``zz_legacy_*`` snapshot taken by ``pre-35-snapshot-sale-cashier`` and
 creates, in this order (each step references the previous ones):
 
-    cashbox.template  -> pos.bill            (company-currency values only)
+    cashbox.template  -> pos.bill            (one per value and currency)
     payment journals  -> pos.payment.method  (one per journal)
     sale.cashier      -> pos.config
 
@@ -11,15 +11,17 @@ Everything that has no native destination is logged as a warning per cash
 register, so the report of what the client loses comes from its own data.
 Re-running is safe: registers already migrated are skipped.
 
-Pending decisions (the script only reports them; a viable solution must be
-found before go-live):
-  * Foreign-currency journals and pricelists (USD) are skipped. Native POS
-    requires a single currency per register and ``pos_multi_currency`` needs a
-    company-currency journal with ``foreign_currency_id``.
-  * A cash journal shared by several registers is assigned to the first one
-    only (active first, then lowest id): native POS forbids one cash method in
-    several registers. Some of these journals are not real cash (withholdings,
-    exchange difference) and must be reviewed one by one.
+Foreign-currency journals, pricelists and bills are migrated when
+``pos_order_currency`` is installed (see pre-35) and skipped otherwise. That
+module needs the main cash drawer, the first cash method, in the company
+currency: a register without one gets no foreign cash. A register that fails
+with its foreign currencies is migrated again without them.
+
+Pending decision (the script only reports it): a cash journal shared by several
+registers is assigned to the first one only (active first, then lowest id),
+because native POS forbids one cash method in several registers. The client
+creates the missing journals. Some of the shared ones are not real cash
+(withholdings, exchange difference) and must be reviewed one by one.
 """
 
 import logging
@@ -72,6 +74,11 @@ _LOST_FIELDS = [
 
 _MAP_TABLE = "zz_legacy_cashier_pos_config_map"
 
+# Order of the cash methods. All of them need one: a method without sequence goes last.
+_SEQUENCE_MAIN_CASH = 10
+_SEQUENCE_CASH = 20
+_SEQUENCE_FOREIGN_CASH = 100
+
 # Integrator accounts that must never be picked as the PoS manager.
 _EXCLUDED_LOGINS = ("iterativo-admin",)
 
@@ -103,27 +110,42 @@ def migrate(cr, version):
     if not done:
         _keep_loyalty_out_of_pos(cr, env)
     _ensure_pos_manager_employee(env, {c["company_id"] for c in pending})
-    bills = _migrate_bills(cr, env)
+    multi_currency = "order_currency_ids" in env["pos.config"]._fields
+    bills = _migrate_bills(cr, env, multi_currency)
     methods = _PaymentMethods(env)
     failed = []
     for cashier in pending:
-        # One broken register must not abort the whole upgrade; failures are warnings
-        # (with traceback) so they do not mark the upgrade as failed.
-        try:
-            with util.savepoint(cr), mute_logger("odoo.sql_db"):
-                _migrate_cashier(cr, env, cashier, bills, methods)
-        except Exception:
-            _logger.warning(
-                "Cash register '%s' (sale.cashier %d) NOT migrated.", cashier["name"], cashier["id"], exc_info=True
-            )
-            env.invalidate_all(flush=False)
-            methods.release(cashier)
+        migrated = _try_cashier(cr, env, cashier, bills, methods, multi_currency)
+        if not migrated and multi_currency:
+            _logger.warning("Cash register '%s': trying again without foreign currencies.", cashier["name"])
+            migrated = _try_cashier(cr, env, cashier, bills, methods, False)
+        if not migrated:
             failed.append(cashier["name"])
 
+    _report_missing_rates(env)
     _report_refund_reasons(cr)
     _logger.info("Migrated %d cash register(s) to pos.config.", len(pending) - len(failed))
     if failed:
         _logger.warning("%d cash register(s) failed and must be created by hand: %s", len(failed), ", ".join(failed))
+
+
+def _try_cashier(cr, env, cashier, bills, methods, multi_currency):
+    """Migrate one register; return whether it was created.
+
+    One broken register must not abort the whole upgrade; failures are warnings
+    (with traceback) so they do not mark the upgrade as failed.
+    """
+    try:
+        with util.savepoint(cr), mute_logger("odoo.sql_db"):
+            _migrate_cashier(cr, env, cashier, bills, methods, multi_currency)
+    except Exception:
+        _logger.warning(
+            "Cash register '%s' (sale.cashier %d) NOT migrated.", cashier["name"], cashier["id"], exc_info=True
+        )
+        env.invalidate_all(flush=False)
+        methods.release(cashier)
+        return False
+    return True
 
 
 def _keep_loyalty_out_of_pos(cr, env):
@@ -141,7 +163,8 @@ def _keep_loyalty_out_of_pos(cr, env):
     count = cr.rowcount
     if util.table_exists(cr, "loyalty_program_pos_config_rel"):
         cr.execute("DELETE FROM loyalty_program_pos_config_rel")
-    env.invalidate_all(flush=False)
+    # Flush: the operation types just given to the warehouses are still pending.
+    env.invalidate_all()
     if count:
         _logger.warning(
             "%d loyalty program(s) taken out of Point of Sale (they never ran in v17 registers);"
@@ -245,36 +268,44 @@ def _rel(cr, table, src, dst, src_id):
     return [row[0] for row in cr.fetchall()]
 
 
-def _migrate_bills(cr, env):
-    """Return ``{cashbox_template_id: pos.bill id}`` for company-currency values in range."""
+def _migrate_bills(cr, env, multi_currency):
+    """Return ``{cashbox_template_id: (pos.bill id, foreign currency id or False)}`` for values in range."""
     if not util.table_exists(cr, "zz_legacy_cashbox_template"):
         return {}
     rows = _fetch(
         cr,
         """
-        SELECT t.id, t.value, t.currency_id = c.currency_id AS company_currency
+        SELECT t.id, t.value, t.currency_id = c.currency_id AS company_currency,
+               t.currency_id, cur.name AS currency_name
           FROM zz_legacy_cashbox_template t
           JOIN res_company c ON c.id = t.company_id
+          LEFT JOIN res_currency cur ON cur.id = t.currency_id
          WHERE t.sale_session_id IS NULL
         """,
     )
     Bill = env["pos.bill"]
-    by_value = {b.value: b.id for b in Bill.search([])}
+    # The same value exists in several currencies; no currency means the one of the register.
+    by_value = {(multi_currency and b.currency_id.id, b.value): b.id for b in Bill.search([])}
     mapping, foreign, out_of_range = {}, [], []
     for row in rows:
         value = row["value"]
-        if not row["company_currency"]:
+        currency_id = False if row["company_currency"] else row["currency_id"]
+        if not row["company_currency"] and not (multi_currency and currency_id):
             foreign.append(value)
             continue
         if not (_BILL_MIN <= value <= _BILL_MAX):
             out_of_range.append(value)
             continue
-        if value not in by_value:
-            by_value[value] = Bill.create({"name": f"{value:.2f}", "value": value}).id
-        mapping[row["id"]] = by_value[value]
+        key = (currency_id, value)
+        if key not in by_value:
+            vals = {"name": f"{value:.2f}", "value": value}
+            if currency_id:
+                vals.update({"name": f"{row['currency_name']} {value:.2f}", "currency_id": currency_id})
+            by_value[key] = Bill.create(vals).id
+        mapping[row["id"]] = (by_value[key], currency_id)
     if foreign:
         _logger.warning(
-            "%d foreign-currency denomination(s) not migrated (pos.bill has no currency): %s",
+            "%d foreign-currency denomination(s) not migrated (pos_order_currency is not installed): %s",
             len(foreign),
             sorted(set(foreign)),
         )
@@ -296,11 +327,11 @@ class _PaymentMethods:
         self.env = env
         self.cash_owner = {}
 
-    def get(self, journal, cashier):
-        """Return the method id for ``journal``, or a reason why it cannot be used."""
+    def get(self, journal, cashier, multi_currency):
+        """Return the method for ``journal``, or a reason why it cannot be used."""
         if journal.type not in ("cash", "bank"):
             return None, f"journal type {journal.type}"
-        if journal.currency_id and journal.currency_id != journal.company_id.currency_id:
+        if _is_foreign(journal) and not multi_currency:
             return None, f"foreign currency {journal.currency_id.name}"
         if journal.type == "cash":
             owner = self.cash_owner.setdefault(journal.id, cashier)
@@ -312,7 +343,7 @@ class _PaymentMethods:
             method = Method.create(
                 {"name": journal.name, "journal_id": journal.id, "company_id": journal.company_id.id}
             )
-        return method.id, None
+        return method, None
 
     def release(self, cashier):
         """Free the cash journals claimed by a register whose migration failed."""
@@ -321,57 +352,116 @@ class _PaymentMethods:
                 del self.cash_owner[journal_id]
 
 
-def _migrate_cashier(cr, env, cashier, bills, methods):
+def _is_foreign(journal):
+    return bool(journal.currency_id) and journal.currency_id != journal.company_id.currency_id
+
+
+def _migrate_methods(cr, env, cashier, methods, issues, multi_currency):
+    """Return the payment methods of a register, with its cash drawers in order."""
+    payment_methods = env["pos.payment.method"]
+    journal_ids = _rel(cr, "payment_id", "sale_cashier_id", "account_journal_id", cashier["id"])
+    journals = env["account.journal"].browse(journal_ids).exists()
+    shared_ids = _shared_journal_ids(cr)
+    # Company currency first: whether it has cash decides if the foreign one can be used.
+    for journal in journals.sorted(_is_foreign):
+        if journal.company_id.id != cashier["company_id"]:
+            issues.append(f"payment journal '{journal.name}' belongs to another company")
+            continue
+        is_foreign_cash = journal.type == "cash" and _is_foreign(journal)
+        if is_foreign_cash and multi_currency and not payment_methods.filtered("is_cash_count"):
+            issues.append(f"payment journal '{journal.name}' skipped: the register has no cash in the company currency")
+            continue
+        method, reason = methods.get(journal, cashier, multi_currency)
+        if method:
+            payment_methods |= method
+        else:
+            issues.append(f"payment journal '{journal.name}' skipped: {reason}")
+    if not payment_methods:
+        issues.append("NO payment method migrated: the register cannot take payments until one is set")
+    if not payment_methods.journal_id.filtered(_is_foreign):
+        return payment_methods
+
+    # The first cash method is the main drawer, the one that gives the change.
+    cash = payment_methods.filtered("is_cash_count")
+    company_cash = cash.filtered(lambda method: not _is_foreign(method.journal_id))
+    main_cash = (
+        company_cash.filtered(lambda method: method.journal_id.id == cashier.get("payment_journal_id"))
+        or company_cash.filtered(lambda method: method.journal_id.id not in shared_ids)
+        or company_cash
+    )[:1]
+    for method in cash:
+        if method == main_cash:
+            method.sequence = _SEQUENCE_MAIN_CASH
+        elif method in company_cash:
+            method.sequence = _SEQUENCE_CASH
+        else:
+            method.sequence = _SEQUENCE_FOREIGN_CASH
+    if main_cash:
+        others = ", ".join((cash - main_cash).mapped("name"))
+        issues.append(f"main cash drawer to review: '{main_cash.name}'; also counted at closing: {others or 'none'}")
+    return payment_methods
+
+
+def _shared_journal_ids(cr):
+    """Payment journals used by more than one register."""
+    if not util.table_exists(cr, "zz_legacy_payment_id"):
+        return set()
+    cr.execute(
+        "SELECT account_journal_id FROM zz_legacy_payment_id GROUP BY account_journal_id"
+        " HAVING count(DISTINCT sale_cashier_id) > 1"
+    )
+    return {row[0] for row in cr.fetchall()}
+
+
+def _migrate_cashier(cr, env, cashier, bills, methods, multi_currency):
     name = cashier["name"]
     company = env["res.company"].browse(cashier["company_id"])
     issues = []
 
-    method_ids = []
-    for journal_id in _rel(cr, "payment_id", "sale_cashier_id", "account_journal_id", cashier["id"]):
-        journal = env["account.journal"].browse(journal_id).exists()
-        if not journal:
-            continue
-        if journal.company_id != company:
-            issues.append(f"payment journal '{journal.name}' belongs to another company")
-            continue
-        method_id, reason = methods.get(journal, cashier)
-        if method_id:
-            method_ids.append(method_id)
-        else:
-            issues.append(f"payment journal '{journal.name}' skipped: {reason}")
-    if not method_ids:
-        issues.append("NO payment method migrated: the register cannot take payments until one is set")
+    payment_methods = _migrate_methods(cr, env, cashier, methods, issues, multi_currency)
 
     currency = company.currency_id
     pricelist_ids = _rel(
         cr, "product_pricelist_sale_cashier_rel", "sale_cashier_id", "product_pricelist_id", cashier["id"]
     )
     pricelists = env["product.pricelist"].browse(pricelist_ids).exists()
-    foreign = pricelists.filtered(lambda p: p.currency_id != currency)
-    if foreign:
-        issues.append(f"pricelists skipped (foreign currency): {', '.join(foreign.mapped('name'))}")
-    pricelists -= foreign
     default_pricelist = env["product.pricelist"].browse(cashier["pricelist_id"]).exists()
-    if default_pricelist and default_pricelist.currency_id != currency:
-        default_pricelist = env["product.pricelist"]
-    if default_pricelist:
-        pricelists |= default_pricelist
+    if not multi_currency:
+        foreign = pricelists.filtered(lambda p: p.currency_id != currency)
+        if foreign:
+            issues.append(f"pricelists skipped (foreign currency): {', '.join(foreign.mapped('name'))}")
+        pricelists -= foreign
+        if default_pricelist.currency_id != currency:
+            default_pricelist = env["product.pricelist"]
+    pricelists |= default_pricelist
+    fallback_pricelist = pricelists.filtered(lambda p: p.currency_id == currency)[:1] or pricelists[:1]
+    order_currencies = (payment_methods.journal_id.currency_id | pricelists.currency_id) - currency
+    if order_currencies and pricelists.currency_id <= currency:
+        names = ", ".join(order_currencies.mapped("name"))
+        issues.append(f"it can collect in {names} but not sell in it: no pricelist in that currency")
 
     templates = _rel(cr, "cashbox_template_sale_cashier_rel", "sale_cashier_id", "cashbox_template_id", cashier["id"])
+    bill_ids = {
+        bill_id
+        for bill_id, currency_id in (bills[t] for t in templates if t in bills)
+        if not currency_id or currency_id in order_currencies.ids
+    }
     vals = {
         "name": name,
         "active": cashier["active"],
         "company_id": company.id,
         "journal_id": env["account.journal"].with_company(company)._ensure_company_account_journal().id,
-        "payment_method_ids": [Command.set(method_ids)],
+        "payment_method_ids": [Command.set(payment_methods.ids)],
         "use_pricelist": bool(pricelists),
-        "pricelist_id": (default_pricelist or pricelists[:1]).id,
+        "pricelist_id": (default_pricelist or fallback_pricelist).id,
         "available_pricelist_ids": [Command.set(pricelists.ids)],
         "set_maximum_difference": bool(cashier["amount_authorized_diff"]),
         "amount_authorized_diff": cashier["amount_authorized_diff"] or 0.0,
         "module_pos_hr": bool(cashier.get("use_generic_users")),
-        "default_bill_ids": [Command.set(sorted({bills[t] for t in templates if t in bills}))],
+        "default_bill_ids": [Command.set(sorted(bill_ids))],
     }
+    if order_currencies:
+        vals["order_currency_ids"] = [Command.set(order_currencies.ids)]
 
     invoice_journal = env["account.journal"].browse(cashier["journal_id"]).exists()
     if invoice_journal.type == "sale" and invoice_journal.company_id == company:
@@ -386,7 +476,7 @@ def _migrate_cashier(cr, env, cashier, bills, methods):
     config = env["pos.config"].with_company(company).create(vals)
     cr.execute(util.format_query(cr, "INSERT INTO {} VALUES (%s, %s)", _MAP_TABLE), [cashier["id"], config.id])
 
-    issues += _lost_fields(cr, cashier)
+    issues += _lost_fields(cr, cashier, payment_methods)
     if issues:
         _logger.warning("Cash register '%s' -> pos.config %d:\n  - %s", name, config.id, "\n  - ".join(issues))
     else:
@@ -407,10 +497,13 @@ def _picking_type(cr, env, cashier, issues):
     return warehouse.pos_type_id
 
 
-def _lost_fields(cr, cashier):
+def _lost_fields(cr, cashier, payment_methods):
+    main_cash = payment_methods.filtered(lambda method: method.sequence == _SEQUENCE_MAIN_CASH)
     lost = []
     for field in _LOST_FIELDS:
         value = cashier.get(field)
+        if field == "payment_journal_id" and value in main_cash.journal_id.ids:
+            continue
         if value not in (None, False, "", 0, 0.0):
             lost.append(field if value is True else f"{field}={value}")
     issues = [f"no native equivalent: {', '.join(lost)}"] if lost else []
@@ -421,6 +514,22 @@ def _lost_fields(cr, cashier):
     if reasons:
         issues.append(f"return reasons not migrated: {len(reasons)}")
     return issues
+
+
+def _report_missing_rates(env):
+    """A register does not open while one of its additional currencies has no rate."""
+    if "order_currency_ids" not in env["pos.config"]._fields:
+        return
+    configs = env["pos.config"].with_context(active_test=False).search([("order_currency_ids", "!=", False)])
+    for company, company_configs in configs.grouped("company_id").items():
+        for currency in company_configs.order_currency_ids:
+            domain = [("currency_id", "=", currency.id), ("company_id", "in", (False, company.root_id.id))]
+            if not env["res.currency.rate"].search_count(domain, limit=1):
+                _logger.warning(
+                    "Company '%s' has no %s rate: its registers with that currency will not open until one is set.",
+                    company.name,
+                    currency.name,
+                )
 
 
 def _report_refund_reasons(cr):

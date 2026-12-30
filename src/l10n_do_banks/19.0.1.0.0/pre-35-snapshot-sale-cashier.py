@@ -11,7 +11,8 @@ gone by then. This script bridges both moments:
      is validated.
   2. Keeps cash register / session traceability on invoices and payments as a
      read-only manual text field ``x_legacy_cashier``.
-  3. Forces the install of ``point_of_sale``.
+  3. Forces the install of ``point_of_sale``, and of ``pos_order_currency`` when a
+     cash register used a journal or a pricelist in a foreign currency.
 
 The sessions and the payment -> session links are also snapshotted for
 ``end-36-migrate-sale-cashier-sessions``; cash counts and journal controls are
@@ -32,6 +33,7 @@ from odoo.upgrade import util
 _logger = logging.getLogger(__name__)
 
 _MODULE = "sale_pos_backend"
+_CURRENCY_MODULE = "pos_order_currency"
 
 # Legacy tables read by end-35 / end-36. The m2m names were checked against a
 # real 17.0 database (``payment_id`` / ``refund_id`` are explicit relations).
@@ -76,6 +78,50 @@ def migrate(cr, version):
 
     util.force_install_module(cr, "point_of_sale")
     _logger.info("point_of_sale forced to install to rebuild the cash registers.")
+    _install_order_currency(cr)
+
+
+def _install_order_currency(cr):
+    """Install the module that lets a register sell and collect in several currencies."""
+    if not _has_foreign_currency(cr):
+        return
+    # Forcing a module that is not in the addons path aborts the whole upgrade.
+    if _CURRENCY_MODULE not in util.get_modules():
+        _logger.warning(
+            "%s is not in the addons path; foreign journals and pricelists of the registers will NOT be migrated.",
+            _CURRENCY_MODULE,
+        )
+        return
+    util.force_install_module(cr, _CURRENCY_MODULE)
+    _logger.info("%s forced to install: some cash registers use a foreign currency.", _CURRENCY_MODULE)
+
+
+def _has_foreign_currency(cr):
+    queries = {
+        "payment_id": """
+            SELECT 1
+              FROM payment_id r
+              JOIN account_journal j ON j.id = r.account_journal_id
+              JOIN res_company c ON c.id = j.company_id
+             WHERE j.currency_id != c.currency_id
+             LIMIT 1
+        """,
+        "product_pricelist_sale_cashier_rel": """
+            SELECT 1
+              FROM product_pricelist_sale_cashier_rel r
+              JOIN sale_cashier s ON s.id = r.sale_cashier_id
+              JOIN product_pricelist l ON l.id = r.product_pricelist_id
+              JOIN res_company c ON c.id = s.company_id
+             WHERE l.currency_id != c.currency_id
+             LIMIT 1
+        """,
+    }
+    for table, query in queries.items():
+        if util.table_exists(cr, table):
+            cr.execute(query)
+            if cr.rowcount:
+                return True
+    return False
 
 
 def _snapshot_tables(cr):

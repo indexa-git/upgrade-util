@@ -84,7 +84,7 @@ def _insert_sessions(cr):
                   JOIN pos_payment_method pm ON pm.id = r.pos_payment_method_id
                   JOIN account_journal j ON j.id = pm.journal_id
                  WHERE j.type = 'cash'
-                 ORDER BY r.pos_config_id, pm.id
+                 ORDER BY r.pos_config_id, pm.sequence, pm.id
             ), legacy AS MATERIALIZED (
                 -- The new id is reserved here so the v17 -> v19 map needs no join back.
                 SELECT s.*, cm.pos_config_id, nextval('pos_session_id_seq') AS new_id
